@@ -1,0 +1,67 @@
+# Rust build output
+target/
+**/*.rs.bk
+
+# Python bytecode (tools/*.py)
+__pycache__/
+*.pyc
+
+# A stray CMake tree from an accidental CMake Tools run, outside the Rust build
+/build/
+
+# Editor state
+.vscode/
+.vs/
+.aiexclude
+
+# Logs
+*.log
+
+# Local run and build artifacts, since live-run logs already end in *.log
+build_out*.txt
+check_err.txt
+test_out*.txt
+out.txt
+router_test_out.txt
+ssu2_test_out.txt
+p_hex*.txt
+
+# Operating-system debris
+.DS_Store
+Thumbs.db
+
+# Static-CRT and release/reference binary trees
+target-static/
+dist/
+debug_run_bin/
+reviews/
+eventlog.txt
+
+# DSH relay channel, where the supervisor and the editor exchange chat files
+.relay/
+
+# Router runtime state that must never be committed.
+# The router writes its identity, private keys, NetDB and peer profiles into
+# `data_dir`. When that path is relative (the README example uses
+# `./i2p-data`) the files land inside the tree, and the audit of 2026-11-26
+# found `router.keys.dat` and `keyBackup/private*.key` sitting in the
+# repository root while nothing here ignored them. Those keys are 32 raw
+# bytes of private material, and a single `git add .` would publish the
+# router's identity for anyone to read.
+keys.json
+*.keys.json
+router.keys.dat
+router.info
+router.config
+router.ping
+keyBackup/
+netDb/
+peerProfiles.json
+peerProfiles/
+logs/
+i2p-data/
+i2p-rs/
+
+# Analysis scratch, where tools/profile-log.ps1 and its companions write
+tmp_extract/
+i2p_rust.zip

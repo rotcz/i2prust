@@ -1,0 +1,14 @@
+# Formatting policy.
+#
+# The tree is formatted by hand, and deliberately so: each wire layout, each
+# sequence of protocol calls, and each comment beside the constant it explains
+# keeps the shape that memory and clarity demand, while a blanket `cargo fmt`
+# would quietly reflow thousands of lines, blur the record of each deliberate
+# choice, and bury the real change beneath a tide of review diffs.
+#
+# `disable_all_formatting` makes that resolve explicit and enforceable:
+# `cargo fmt` becomes a no-op, so neither an editor-on-save hook nor a
+# well-meaning contributor can reformat the workspace by accident. Style is
+# judged instead by `cargo clippy --workspace --all-targets -- -D warnings`,
+# which forms part of the gate (see CONTRIBUTING.md).
+disable_all_formatting = true

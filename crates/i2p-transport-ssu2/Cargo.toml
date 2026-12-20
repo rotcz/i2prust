@@ -1,0 +1,33 @@
+[package]
+name = "i2p-transport-ssu2"
+version = "0.2.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+flate2 = "1.0"
+socket2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+i2p-config = { path = "../i2p-config" }
+chacha20poly1305 = { workspace = true }
+rand = { workspace = true }
+hkdf = { workspace = true }
+sha2 = { workspace = true }
+i2p-i2np = { path = "../i2p-i2np" }
+i2p-crypto = { path = "../i2p-crypto" }
+i2p-core = { path = "../i2p-core" }
+i2p-metrics = { path = "../i2p-metrics" }
+x25519-dalek.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+proptest = "1.4"
+hex = "0.4"
+ed25519-dalek = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

@@ -1,0 +1,70 @@
+﻿name: CI
+
+# The gate every change must pass locally (see CONTRIBUTING.md) is exactly
+# what runs here: clippy with warnings denied and the workspace test suite,
+# which includes the documentation link check in
+# `crates/i2p-router/tests/doc_links.rs`.
+#
+# Formatting is deliberately left unchecked: the tree is formatted by hand,
+# and `rustfmt.toml` disables reformatting explicitly (roadmap W8.2).
+#
+# `--all-features` is intentionally absent: the default feature set is the
+# shipping configuration, and enabling every combination would turn optional
+# experimental paths into quiet CI blockers.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # A stale `target/debug/incremental` can produce bogus link errors, as the
+  # note in docs/ROADMAP.md explains.
+  CARGO_INCREMENTAL: "0"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The gate: clippy, tests, and the documentation links that bind them.
+  gate:
+    name: gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain (clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked
+
+  # Documentation, where broken intra-doc links are errors.
+  docs:
+    name: docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build rustdoc (broken intra-doc links are errors)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps

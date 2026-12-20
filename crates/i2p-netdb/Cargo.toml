@@ -1,0 +1,21 @@
+[package]
+name = "i2p-netdb"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+i2p-core = { path = "../i2p-core" }
+i2p-metrics = { path = "../i2p-metrics" }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+rand = { workspace = true }
+hex = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

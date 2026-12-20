@@ -1,0 +1,33 @@
+[package]
+name = "i2p-core-fuzz"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[package.metadata]
+fuzz = true
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
+i2p-core = { path = ".." }
+
+[[bin]]
+name = "ls2"
+path = "fuzz_targets/ls2.rs"
+
+[[bin]]
+name = "meta_ls2"
+path = "fuzz_targets/meta_ls2.rs"
+
+[[bin]]
+name = "els2"
+path = "fuzz_targets/els2.rs"
+
+[[bin]]
+name = "b33"
+path = "fuzz_targets/b33.rs"
+
+[[bin]]
+name = "router_info"
+path = "fuzz_targets/router_info.rs"

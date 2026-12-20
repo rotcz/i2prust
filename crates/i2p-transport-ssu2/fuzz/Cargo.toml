@@ -1,0 +1,22 @@
+[package]
+name = "i2p-transport-ssu2-fuzz"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[package.metadata]
+fuzz = true
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
+i2p-transport-ssu2 = { path = ".." }
+x25519-dalek = "2"
+
+[[bin]]
+name = "ssu2_data"
+path = "fuzz_targets/ssu2_data.rs"
+
+[[bin]]
+name = "session_request"
+path = "fuzz_targets/session_request.rs"

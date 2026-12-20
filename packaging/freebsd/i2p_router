@@ -1,0 +1,33 @@
+#!/bin/sh
+
+# PROVIDE: i2p_router
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="i2p_router"
+rcvar="i2p_router_enable"
+
+load_rc_config "${name}"
+
+: "${i2p_router_enable:=NO}"
+: "${i2p_router_user:=_i2prs}"
+: "${i2p_router_group:=_i2prs}"
+: "${i2p_router_data_dir:=/var/db/i2p-rs}"
+: "${i2p_router_chdir:=/usr/local/share/i2p-router}"
+
+pidfile="/var/run/i2p-router/${name}.pid"
+child_pidfile="/var/run/i2p-router/${name}.child.pid"
+command="/usr/sbin/daemon"
+procname="/usr/local/bin/i2p-router"
+start_precmd="i2p_router_prestart"
+command_args="-f -P ${pidfile} -p ${child_pidfile} -r -T ${name} -u ${i2p_router_user} /usr/bin/env XDG_DATA_HOME=$(dirname "${i2p_router_data_dir}") ${procname}"
+
+i2p_router_prestart()
+{
+    install -d -m 0750 -o "${i2p_router_user}" -g "${i2p_router_group}" /var/run/i2p-router
+    install -d -m 0750 -o "${i2p_router_user}" -g "${i2p_router_group}" "${i2p_router_data_dir}"
+}
+
+run_rc_command "$1"

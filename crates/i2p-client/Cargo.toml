@@ -1,0 +1,25 @@
+[package]
+name = "i2p-client"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+bytes = { workspace = true }
+rand = { workspace = true }
+ed25519-dalek = { workspace = true }
+x25519-dalek = { workspace = true }
+i2p-core = { path = "../i2p-core" }
+i2p-metrics = { path = "../i2p-metrics" }
+i2p-crypto = { path = "../i2p-crypto" }
+i2p-i2np = { path = "../i2p-i2np" }
+i2p-streaming = { path = "../i2p-streaming" }

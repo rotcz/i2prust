@@ -1,0 +1,22 @@
+[package]
+name = "i2p-streaming"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "I2P Streaming Protocol — reliable stream transport over I2P tunnels"
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+rand = { workspace = true }
+sha2 = { workspace = true }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { workspace = true }
+tracing = "0.1"
+i2p-core = { path = "../i2p-core" }
+i2p-metrics = { path = "../i2p-metrics" }
+i2p-crypto = { path = "../i2p-crypto" }

@@ -1,0 +1,848 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>I2P Rust Router Console</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+    <link rel="stylesheet" href="/style.css">
+    <script src="/theme.js"></script>
+</head>
+<body>
+    <!-- The Damascus-steel texture: fractal noise at a base frequency of 0.085,
+         mapped to the two dark tones of the palette. It is fixed and
+         pointer-transparent, so it never interferes with the page. -->
+    <svg class="damascus-bg" aria-hidden="true">
+        <defs>
+            <filter id="damascus-steel" x="0%" y="0%" width="100%" height="100%" color-interpolation-filters="sRGB">
+                <feTurbulence type="fractalNoise" baseFrequency="0.085 0.085" numOctaves="2" seed="12" result="noise" />
+                <feColorMatrix type="matrix" in="noise" result="mono"
+                    values="1 0 0 0 0
+                            1 0 0 0 0
+                            1 0 0 0 0
+                            0 0 0 0 1" />
+                <feComponentTransfer in="mono">
+                    <feFuncR type="table" tableValues="0.031 0.031 0.173 0.173 0.031 0.031 0.173 0.173 0.031 0.031 0.173 0.173 0.031 0.031 0.173 0.173 0.031 0.031 0.173 0.173 0.031 0.031 0.173 0.173 0.031" />
+                    <feFuncG type="table" tableValues="0.035 0.035 0.188 0.188 0.035 0.035 0.188 0.188 0.035 0.035 0.188 0.188 0.035 0.035 0.188 0.188 0.035 0.035 0.188 0.188 0.035 0.035 0.188 0.188 0.035" />
+                    <feFuncB type="table" tableValues="0.043 0.043 0.220 0.220 0.043 0.043 0.220 0.220 0.043 0.043 0.220 0.220 0.043 0.043 0.220 0.220 0.043 0.043 0.220 0.220 0.043 0.043 0.220 0.220 0.043" />
+                </feComponentTransfer>
+            </filter>
+        </defs>
+        <rect width="100%" height="100%" fill="#08090b" filter="url(#damascus-steel)" />
+    </svg>
+
+    <div class="container">
+        <header>
+            <h1 class="logo"><span class="logo-dot"></span>I2P <span>Rust</span> Router</h1>
+            <div class="header-actions">
+                <div class="status-bar" aria-live="polite">
+                    <span class="status-indicator" id="statusIndicator"></span>
+                    <span id="statusText">Connecting…</span>
+                </div>
+                <button id="themeToggle" class="theme-toggle" type="button"
+                        title="Switch between light and dark theme">Light</button>
+            </div>
+        </header>
+
+        <nav role="tablist" aria-label="Console sections">
+            <button id="nav-overview" class="nav-btn active" type="button" role="tab" aria-selected="true" aria-controls="tab-overview" data-tab="overview" title="Overall router status, network connectivity, resources, and live bandwidth">Overview</button>
+            <button id="nav-tunnels" class="nav-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-tunnels" data-tab="tunnels" title="Active inbound, outbound, and transit (participating) tunnels">Tunnels</button>
+            <button id="nav-services" class="nav-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-services" data-tab="services" title="Hosted local services (eepsites) and client bridge/proxy sessions">Services</button>
+            <button id="nav-names" class="nav-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-names" data-tab="names" title="Local address book names, aliases, and subscription feeds">Names</button>
+            <button id="nav-netdb" class="nav-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-netdb" data-tab="netdb" title="Network database explorer (RouterInfo / LeaseSet lookup) and reseed bootstrap">NetDB</button>
+            <button id="nav-profiling" class="nav-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-profiling" data-tab="profiling" title="Peer performance profiles, latency metrics, and connection diagnostics">Profiling</button>
+            <button id="nav-logs" class="nav-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-logs" data-tab="logs" title="In-memory router logs and diagnostic bundle export">Logs</button>
+            <button id="nav-settings" class="nav-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-settings" data-tab="settings" title="Router configuration editor and tunnel pool parameters">Settings</button>
+        </nav>
+
+        <main>
+            <noscript>
+                <div class="card noscript-banner">
+                    <h3>JavaScript Required</h3>
+                    <p>This router console uses JavaScript to fetch live status, render charts, and send control actions to the local router API. Enable JavaScript for this origin or use the JSON endpoints directly.</p>
+                </div>
+            </noscript>
+
+            <!-- Overview -->
+            <section id="tab-overview" class="tab-content active" role="tabpanel" aria-labelledby="nav-overview">
+                <div class="overview-hero">
+                    <div class="overview-side">
+                        <div class="card">
+                            <h3>Router Status</h3>
+                            <table class="info-table">
+                                <tbody>
+                                    <tr><td title="Overall operational status of the I2P router process">Status</td><td id="routerStatus">-</td></tr>
+                                    <tr><td title="Daemon lifecycle state and control loop status">Daemon</td><td id="daemonStatus">-</td></tr>
+                                    <tr><td title="Time elapsed since the router process started">Uptime</td><td id="uptime">-</td></tr>
+                                    <tr><td title="Release version of the I2P Rust router">Version</td><td id="version">-</td></tr>
+                                    <tr><td title="Cryptographic public key identifying this router in the I2P network">Router Key</td><td id="routerKey" class="mono key-break">-</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="card actions-card">
+                            <h3>Actions</h3>
+                            <div class="actions-row">
+                                <button id="refreshBtn" class="btn-secondary" type="button" title="Immediately refresh status, tunnels, and bandwidth data">Refresh</button>
+                                <button id="gracefulShutdownBtn" class="btn-secondary" type="button" title="Stop accepting/building new tunnels and shut down once all active tunnels naturally expire (up to ~11 min)">Graceful Shutdown</button>
+                                <button id="shutdownBtn" class="btn-danger" type="button" title="Start graceful shutdown (or click again during graceful shutdown to stop immediately after saving NetDB)">Shutdown Router</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="card bandwidth-card">
+                        <div class="card-head">
+                            <h3>Bandwidth</h3>
+                            <div class="bandwidth-controls">
+                                <span class="bw-legend" title="Inbound network traffic (download)"><span class="bw-dot bw-dot-in"></span>Inbound</span>
+                                <span class="bw-legend" title="Outbound network traffic (upload)"><span class="bw-dot bw-dot-out"></span>Outbound</span>
+                                <button class="bw-source active" data-source="wire" type="button" title="Show physical socket wire traffic including protocol headers">Wire</button>
+                                <button class="bw-source" data-source="payload" type="button" title="Show I2NP tunnel payload traffic excluding transport encapsulation">Payload</button>
+                                <button class="bw-range active" data-range="60s" type="button" title="Display the last 60 seconds of bandwidth history (1-second sampling)">60 s</button>
+                                <button class="bw-range" data-range="60m" type="button" title="Display the last 60 minutes of bandwidth history (1-minute averages)">60 min</button>
+                            </div>
+                        </div>
+                        <div class="bandwidth-stats">
+                            <span title="Current physical wire inbound throughput over network sockets (includes headers and crypto overhead)">Wire in <strong id="bwWireInNow">-</strong></span>
+                            <span title="Current physical wire outbound throughput over network sockets (includes headers and crypto overhead)">Wire out <strong id="bwWireOutNow">-</strong></span>
+                            <span title="Total cumulative bytes received over physical network sockets">Wire total in <strong id="bwWireInTotal">-</strong></span>
+                            <span title="Total cumulative bytes sent over physical network sockets">Wire total out <strong id="bwWireOutTotal">-</strong></span>
+                        </div>
+                        <div class="bandwidth-stats bandwidth-stats-secondary">
+                            <span title="Current I2NP tunnel payload inbound throughput (actual routed tunnel data)">Payload in <strong id="bwInNow">-</strong></span>
+                            <span title="Current I2NP tunnel payload outbound throughput (actual routed tunnel data)">Payload out <strong id="bwOutNow">-</strong></span>
+                            <span title="Total cumulative I2NP payload bytes received through tunnels">Payload total in <strong id="bwInTotal">-</strong></span>
+                            <span title="Total cumulative I2NP payload bytes sent through tunnels">Payload total out <strong id="bwOutTotal">-</strong></span>
+                            <span title="Distribution of physical wire traffic between UDP (SSU2) and TCP (NTCP2) transports">SSU2 / NTCP2 <strong id="bwTransportSplit">-</strong></span>
+                        </div>
+                        <div class="bandwidth-chart-wrapper">
+                            <canvas id="bandwidthChart" height="180"
+                                aria-label="Inbound and outbound bandwidth history"
+                                title="Live bandwidth graph. Hover over the chart to inspect bandwidth at any second"></canvas>
+                            <div id="bwChartTooltip" class="chart-tooltip"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <h3>Network</h3>
+                    <div class="network-grid">
+                        <table class="info-table">
+                            <tbody>
+                                <tr><td title="Total count of known RouterInfo (routers) and LeaseSet (destinations) in local NetDB">NetDB Size</td><td id="netdbSize">-</td></tr>
+                                <tr><td title="Active authenticated transport sessions with remote peers (SSU2 and NTCP2)">Sessions</td><td id="sessions">-</td></tr>
+                                <tr><td title="Operational inbound and outbound tunnels ready to carry traffic">Active Tunnels</td><td id="activeTunnels">-</td></tr>
+                                <tr><td title="Tunnels currently being negotiated and built across network hops">Pending Tunnels</td><td id="pendingTunnels">-</td></tr>
+                                <tr><td title="Configured tunnel pools managing circuit creation and target counts">Tunnel Pools</td><td id="poolCount">-</td></tr>
+                                <tr><td title="Indicates whether the network database needs bootstrapping from reseed servers">Reseed Needed</td><td id="reseedNeeded">-</td></tr>
+                                <tr><td title="Published bandwidth tier (e.g. L, M, N, O, P, X) advertised in RouterInfo">Bandwidth class</td><td id="bandwidthClass">-</td></tr>
+                                <tr><td title="Direct reachability from internet: OK (reachable), Testing, or Firewalled">Reachability</td><td><span id="netSsu2Badge" class="net-badge">-</span></td></tr>
+                            </tbody>
+                        </table>
+                        <div class="network-side">
+                            <table class="info-table">
+                                <tbody>
+                                    <tr><td title="Observed public IPv4 address and discovery method">External IPv4</td><td id="netIpv4" class="mono">-</td></tr>
+                                    <tr><td title="Observed public IPv6 address and discovery method">External IPv6</td><td id="netIpv6" class="mono">-</td></tr>
+                                    <tr><td title="Effective Maximum Transmission Unit negotiated for SSU2 UDP packets">SSU2 MTU</td><td id="netSsu2Mtu" class="mono">-</td></tr>
+                                    <tr><td title="Universal Plug and Play automatic port forwarding status on your local gateway">UPnP</td><td id="netUpnp">-</td></tr>
+                                </tbody>
+                            </table>
+                            <div class="net-introducers">
+                                <div class="net-intro-head" title="Remote relay peers helping other routers connect to us through firewall/NAT">SSU2 introducers
+                                    <span id="netIntroCount" class="net-intro-count">0</span></div>
+                                <ul id="netIntroList" class="net-intro-list">
+                                    <li class="net-intro-empty">None assigned</li>
+                                </ul>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="card resources-card">
+                    <h3>Resources</h3>
+                    <div class="res-grid">
+                        <section class="res-block">
+                            <h4>Memory &amp; Tunnels</h4>
+                            <table class="info-table">
+                                <tbody>
+                                    <tr><td title="Resident Set Size: physical RAM currently occupied by the router process">RSS</td><td id="resRss">-</td></tr>
+                                    <tr><td title="Committed virtual memory allocated by the operating system">Commit</td><td id="resCommit">-</td></tr>
+                                    <tr><td title="Current dynamically allocated heap memory in use">Live heap</td><td id="resHeap">-</td></tr>
+                                    <tr><td title="Highest recorded heap memory allocation since startup">Heap peak</td><td id="resHeapPeak">-</td></tr>
+                                    <tr><td title="Count of large memory allocations of 4 MB or greater">Large allocs (&ge;4&nbsp;MB)</td><td id="resBig">-</td></tr>
+                                    <tr><td title="Completed tunnel builds (outbound / inbound) out of total attempted">Builds (out / in)</td><td id="resBuilds">-</td></tr>
+                                    <tr><td title="Outbound tunnels that timed out or failed connectivity test probes">Tunnel losses (out)</td><td id="resLossOut">-</td></tr>
+                                    <tr><td title="Inbound tunnels that expired or ceased receiving traffic">Tunnel losses (in)</td><td id="resLossIn">-</td></tr>
+                                    <tr><td title="Build requests initiated without a dedicated return tunnel hop">Builds without a reply hop</td><td id="resSkipReply">-</td></tr>
+                                    <tr><td title="Participating transit tunnel requests accepted versus rejected">Transit builds (ok / refused)</td><td id="resTransit">-</td></tr>
+                                    <tr><td title="Tunnels temporarily marked unusable or degraded">Tunnels out of service</td><td id="resOverCap">-</td></tr>
+                                </tbody>
+                            </table>
+                        </section>
+                        <section class="res-block">
+                            <h4>HTTP Proxy Performance</h4>
+                            <table class="info-table">
+                                <tbody>
+                                    <tr><td title="Time to resolve .i2p hostnames to destination keys via local address book">TTFB resolve</td><td id="resTtfbResolve">-</td></tr>
+                                    <tr><td title="Delay waiting for proxy connection gate admission and slot allocation">TTFB gate</td><td id="resTtfbGate">-</td></tr>
+                                    <tr><td title="Duration to build/select tunnels and establish streaming connection to destination">TTFB dial</td><td id="resTtfbDial">-</td></tr>
+                                    <tr><td title="Time elapsed from sending HTTP request to receiving the first response byte">TTFB first byte</td><td id="resTtfbFirstByte">-</td></tr>
+                                    <tr><td title="Total Time to First Byte from client connection to initial response">TTFB total</td><td id="resTtfbTotal">-</td></tr>
+                                    <tr><td title="Ratio or count of reused persistent HTTP keep-alive connections">Keep-alive reuse</td><td id="resKeepAlive">-</td></tr>
+                                    <tr><td title="Completed HTTP response stream framing operations">Framing complete</td><td id="resFraming">-</td></tr>
+                                    <tr><td title="Total HTTP proxy client requests handled">Requests</td><td id="resRequests">-</td></tr>
+                                </tbody>
+                            </table>
+                        </section>
+                        <section class="res-block">
+                            <h4>Queues &amp; Drops</h4>
+                            <table class="info-table">
+                                <tbody>
+                                    <tr><td title="Queued packets waiting in the inbound data processing pipeline">Inbound dispatch (data)</td><td id="resDispatchData">-</td></tr>
+                                    <tr><td title="Queued control, garlic and signaling messages">Inbound dispatch (control)</td><td id="resDispatchControl">-</td></tr>
+                                    <tr><td title="Messages buffered waiting for delivery to client applications (SAM/I2CP)">App RX queue</td><td id="resAppRx">-</td></tr>
+                                    <tr><td title="Outgoing streaming protocol packets buffered for transmission or ACK">Stream outbox</td><td id="resStreamOutbox">-</td></tr>
+                                    <tr><td title="UDP packets queued for transmission in the SSU2 socket send buffer">SSU2 send queue</td><td id="resSsu2Queue">-</td></tr>
+                                </tbody>
+                            </table>
+                        </section>
+                        <section class="res-block">
+                            <h4>Latency &amp; Cryptography</h4>
+                            <table class="info-table">
+                                <tbody>
+                                    <tr><td title="Average queuing latency introduced by inbound bandwidth rate limiting">Limiter wait (in)</td><td id="resLimiterIn">-</td></tr>
+                                    <tr><td title="Average queuing latency introduced by outbound bandwidth rate limiting">Limiter wait (out)</td><td id="resLimiterOut">-</td></tr>
+                                    <tr><td title="Latency and duration of ECIES-X25519-AEAD decryption operations">ECIES decrypt</td><td id="resEcies">-</td></tr>
+                                    <tr><td title="Round-trip time measured during streaming protocol connection handshake (SYN/SYN-ACK)">Stream SYN RTT</td><td id="resSyn">-</td></tr>
+                                </tbody>
+                            </table>
+                        </section>
+                        <section class="res-block res-block-wide">
+                            <h4>Tunnel build cohorts</h4>
+                            <div class="table-wrap">
+                                <table class="pool-table res-cohorts">
+                                    <thead>
+                                        <tr>
+                                            <th title="Direction of the tunnel: Inbound (towards us) or Outbound (originating from us)">Direction</th>
+                                            <th title="Tunnel build record format: Short (Variable Tunnel Build) or Long">Format</th>
+                                            <th title="Total build attempts initiated for this cohort">Started</th>
+                                            <th title="Build requests successfully accepted by all intermediate hops">Accepted</th>
+                                            <th title="Build requests explicitly rejected by a peer along the path">Reject</th>
+                                            <th title="Build requests that timed out without receiving replies from hops">Expired</th>
+                                            <th title="Build requests currently in progress awaiting replies">In flight</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="resCohorts">
+                                        <tr><td colspan="7" class="res-empty">No build data</td></tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </section>
+                    </div>
+                </div>
+
+                <div class="card mtu-card">
+                    <h3>MTU <span class="note" id="mtuCapturedAt">-</span></h3>
+                    <div class="mtu-grid">
+                        <section class="mtu-block">
+                            <h4>Local &amp; SSU2 engine path MTU</h4>
+                            <div class="table-wrap">
+                                <table class="info-table mtu-table">
+                                    <thead><tr><th></th><th title="Internet Protocol version 4 path MTU values">IPv4</th><th title="Internet Protocol version 6 path MTU values">IPv6</th></tr></thead>
+                                    <tbody>
+                                        <tr><td title="MTU value configured in settings or set to auto">Configured</td><td id="mtuConfigured4">-</td><td id="mtuConfigured6">-</td></tr>
+                                        <tr><td title="MTU reported by the operating system network interface and route table">OS detected</td><td id="mtuDetected4">-</td><td id="mtuDetected6">-</td></tr>
+                                        <tr><td title="Platform-specific MTU workarounds or clamping constraints applied">Quirk</td><td id="mtuQuirk4">-</td><td id="mtuQuirk6">-</td></tr>
+                                        <tr><td title="Final negotiated Path MTU used for packet transmission">Effective path MTU</td><td id="mtuEffective4">-</td><td id="mtuEffective6">-</td></tr>
+                                        <tr><td title="MTU value published in our RouterInfo descriptor to the network">Advertised in RI</td><td id="mtuAdvertised4">-</td><td id="mtuAdvertised6">-</td></tr>
+                                        <tr><td title="MTU verified by active bidirectional SSU2 uplink probes">SSU2 uplink probe</td><td id="mtuUplink4">-</td><td id="mtuUplink6">-</td></tr>
+                                        <tr><td title="Active MTU currently enforced by the SSU2 transport engine">Engine active</td><td id="mtuEngine4">-</td><td id="mtuEngine6">-</td></tr>
+                                        <tr><td title="MTU verified during SessionConfirmed handshake phase">SessionConfirmed</td><td id="mtuConfirm4">-</td><td id="mtuConfirm6">-</td></tr>
+                                        <tr><td title="Don't Fragment (DF) bit status on UDP sockets for PMTU discovery">Socket DF flag</td><td id="mtuDf4">-</td><td id="mtuDf6">-</td></tr>
+                                        <tr><td title="Post-quantum hybrid handshake packet size headroom validation">PQ ML-KEM-768 gate</td><td id="mtuPq4">-</td><td id="mtuPq6">-</td></tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </section>
+                        <section class="mtu-block mtu-side">
+                            <h4>Streaming layer</h4>
+                            <table class="info-table">
+                                <tbody>
+                                    <tr><td title="Default Maximum Segment Size (MSS) for the streaming protocol">Protocol defaults</td><td id="mtuStreamDefaults">-</td></tr>
+                                    <tr><td title="Configured MTU for locally hosted services and eepsites">Hosted endpoints</td><td id="mtuStreamHosted">-</td></tr>
+                                    <tr><td title="Active streaming sessions count and their effective segment sizes">Open streams</td><td id="mtuStreamOpen">-</td></tr>
+                                    <tr><td title="Streams limited by remote peer receive window or advertised MSS">Peer-limited</td><td id="mtuStreamPeerLimited">-</td></tr>
+                                </tbody>
+                            </table>
+                            <div class="mtu-summary-lines">
+                                <div class="mtu-line" id="mtuBuckets">-</div>
+                                <div class="mtu-line" id="mtuCounters">-</div>
+                                <div class="mtu-line" id="mtuCache">-</div>
+                            </div>
+                        </section>
+                        <section class="mtu-block mtu-block-wide">
+                            <h4>Live SSU2 sessions</h4>
+                            <div class="table-wrap">
+                                <table class="pool-table mtu-sessions">
+                                    <thead>
+                                        <tr>
+                                            <th title="Peer IP address group or network prefix">Group</th>
+                                            <th title="Number of active established SSU2 sessions in this group">Sessions</th>
+                                            <th title="Minimum, average, and maximum data phase MTU across sessions">data_mtu min/avg/max</th>
+                                            <th title="Minimum, average, and maximum handshake large MTU">large_mtu min/avg/max</th>
+                                            <th title="Maximum payload byte capacity supported across sessions">max_payload min/avg/max</th>
+                                            <th title="Peer advertised capabilities and transport flags">Peer cap</th>
+                                            <th title="Status of uplink MTU probing with peers in this group">Probe</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="mtuSessionRows">
+                                        <tr><td colspan="7" class="res-empty">No established sessions</td></tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </section>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Tunnels -->
+            <section id="tab-tunnels" class="tab-content" role="tabpanel" aria-labelledby="nav-tunnels">
+                <div class="card">
+                    <h3>Tunnel Information</h3>
+                    <div class="kpi-grid">
+                        <div class="kpi-item">
+                            <span class="kpi-label" title="Total operational inbound and outbound tunnels ready to route traffic">Active Tunnels</span>
+                            <span class="kpi-value" id="tunnelsActive">-</span>
+                        </div>
+                        <div class="kpi-item">
+                            <span class="kpi-label" title="Tunnels in the process of building across intermediate hops">Pending Tunnels</span>
+                            <span class="kpi-value" id="tunnelsPending">-</span>
+                        </div>
+                        <div class="kpi-item">
+                            <span class="kpi-label" title="Configured pools maintaining inbound, outbound, and exploratory circuits">Tunnel Pools</span>
+                            <span class="kpi-value" id="tunnelsPools">-</span>
+                        </div>
+                        <div class="kpi-item">
+                            <span class="kpi-label" title="Participating tunnels relayed by us on behalf of other network routers">Transit Tunnels</span>
+                            <span class="kpi-value" id="tunnelsTransit">-</span>
+                        </div>
+                        <div class="kpi-item">
+                            <span class="kpi-label" title="Inbound packets received with unknown or already-expired tunnel IDs">Unknown inbound data</span>
+                            <span class="kpi-value" id="tunnelsUnknownInbound">-</span>
+                        </div>
+                        <div class="kpi-item">
+                            <span class="kpi-label" title="Outbound messages waiting for transport connection to the first hop peer">Dial queue</span>
+                            <span class="kpi-value" id="tunnelsDialQueued">-</span>
+                        </div>
+                        <div class="kpi-item">
+                            <span class="kpi-label" title="Delivery failures attempting to transmit messages to the first hop peer">First-hop send failures</span>
+                            <span class="kpi-value" id="tunnelsSendFailed">-</span>
+                        </div>
+                    </div>
+                </div>
+                <div class="card">
+                    <h3>My Inbound Tunnels <span class="note" id="inboundSummary"></span></h3>
+                    <div class="table-wrap">
+                        <table class="pool-table" id="inboundTunnelsTable">
+                            <thead>
+                                <tr>
+                                    <th title="Internal local tunnel identifier">ID</th>
+                                    <th title="32-bit I2P network tunnel ID negotiated with the gateway">Tunnel ID</th>
+                                    <th title="Tunnel pool identifier managing this tunnel">Pool</th>
+                                    <th title="Time elapsed since this tunnel was created (lifetime is normally 10 minutes)">Age</th>
+                                    <th title="Encrypted messages received through this tunnel">Received Msgs</th>
+                                    <th title="Messages successfully decrypted and delivered to local destination">Delivered Msgs</th>
+                                    <th title="Total data received through this tunnel in kilobytes">Received KB</th>
+                                    <th title="Flagged when tunnel fails test queries or drops messages">Suspect</th>
+                                    <th title="Consecutive failed tunnel testing probes">Test Failures</th>
+                                </tr>
+                            </thead>
+                            <tbody id="inboundTunnelsBody">
+                                <tr><td colspan="9">Waiting for status…</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="card">
+                    <h3>My Outbound Tunnels <span class="note" id="outboundSummary"></span></h3>
+                    <div class="table-wrap">
+                        <table class="pool-table" id="outboundTunnelsTable">
+                            <thead>
+                                <tr>
+                                    <th title="Internal local tunnel identifier">ID</th>
+                                    <th title="Tunnel pool identifier managing this tunnel">Pool</th>
+                                    <th title="Time elapsed since this tunnel was created">Age</th>
+                                    <th title="Messages dispatched into this tunnel">Sent Msgs</th>
+                                    <th title="Message transmission failures to the first hop">Send Failed</th>
+                                    <th title="Flagged when tunnel drops traffic or first hop fails">Suspect</th>
+                                </tr>
+                            </thead>
+                            <tbody id="outboundTunnelsBody">
+                                <tr><td colspan="6">Waiting for status…</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="card">
+                    <h3>Transit tunnels (participating) <span class="note" id="transitSummary"></span></h3>
+                    <div class="table-wrap table-scroll">
+                        <table class="pool-table" id="transitTable">
+                            <thead>
+                                <tr>
+                                    <th title="Inbound tunnel identifier from the predecessor hop">Receive ID</th>
+                                    <th title="Position in circuit: Gateway (inbound), Participant (relay), or Endpoint (outbound)">Role</th>
+                                    <th title="Short hash of the predecessor peer in the tunnel circuit">From</th>
+                                    <th title="Outbound tunnel identifier to the successor hop">Send ID</th>
+                                    <th title="Short hash of the successor peer in the tunnel circuit">To</th>
+                                    <th title="Time remaining until this transit tunnel expires and closes">Expires in</th>
+                                    <th title="Total messages routed through this transit tunnel">Messages</th>
+                                    <th title="Total bytes relayed through this transit tunnel">Bytes</th>
+                                    <th title="Current bandwidth throughput of this transit tunnel">Rate</th>
+                                </tr>
+                            </thead>
+                            <tbody id="transitBody">
+                                <tr><td colspan="9">Loading…</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <p class="note" id="transitInactive"></p>
+                </div>
+            </section>
+
+            <!-- Services -->
+            <section id="tab-services" class="tab-content" role="tabpanel" aria-labelledby="nav-services">
+                <div class="card">
+                    <div class="card-head">
+                        <h3>Hosted services <span id="destCount" class="note"></span></h3>
+                        <div class="card-head-actions">
+                            <span id="destStatus" class="settings-status" role="status" aria-live="polite"></span>
+                            <button id="destRefreshBtn" class="btn-secondary btn-compact" type="button" title="Refresh list of locally hosted destinations">Refresh</button>
+                        </div>
+                    </div>
+                    <p class="note card-lead">Destinations hosted by this router: the local eepsite and any SAM, BOB or
+                        I2CP session. Share the <code>.b32.i2p</code> address; private keys never leave the
+                        router.</p>
+                    <div class="table-wrap">
+                        <table class="info-table dest-table">
+                            <thead>
+                                <tr>
+                                    <th title="Local service name or label">Name</th>
+                                    <th title="Base32 destination address (.b32.i2p) used to connect to this service">Address</th>
+                                    <th title="Destination encryption type (e.g. ECIES-X25519)">Encryption</th>
+                                    <th title="LeaseSet format version (e.g. LS2) and publication status">LeaseSet</th>
+                                    <th title="Indicates whether the LeaseSet has been published to NetDB floodfill routers">Published</th>
+                                    <th title="Number of active inbound tunnel gateways published in the LeaseSet">Leases</th>
+                                    <th title="Number of active concurrent streaming connections">Streams</th>
+                                    <th title="cached remote LeaseSets">Clients</th>
+                                </tr>
+                            </thead>
+                            <tbody id="destRows"><tr><td colspan="8">Loading…</td></tr></tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="card">
+                    <div class="card-head">
+                        <h3>Client bridges &amp; proxies <span id="bridgeCount" class="note"></span></h3>
+                        <div class="card-head-actions">
+                            <span id="bridgeStatus" class="settings-status" role="status" aria-live="polite"></span>
+                            <button id="bridgeRefreshBtn" class="btn-secondary btn-compact" type="button" title="Refresh client bridge and proxy session list">Refresh</button>
+                        </div>
+                    </div>
+                    <p class="note card-lead">Local applications connected through SAM v3, I2CP or BOB, and the
+                        traffic the built-in HTTP and SOCKS5 proxies carry. Sessions are listed live;
+                        the hosted table above owns their leases and streams.</p>
+                    <div id="bridgeCards" class="bridge-cards"></div>
+                    <div class="table-wrap">
+                        <table class="info-table dest-table">
+                            <thead>
+                                <tr>
+                                    <th title="Bridge protocol: SAM v3, I2CP, BOB, HTTP, or SOCKS5">Bridge</th>
+                                    <th title="Unique local bridge session identifier">Session</th>
+                                    <th title="Traffic style: STREAM (TCP-like), DATAGRAM (UDP-like), or RAW">Style</th>
+                                    <th title="Base32 destination identity associated with this session">Destination</th>
+                                    <th title="Ephemeral destination created for this session only">Transient</th>
+                                    <th title="Time elapsed since the bridge session was opened">Age</th>
+                                    <th title="Time elapsed since the last data transfer on this session">Idle</th>
+                                </tr>
+                            </thead>
+                            <tbody id="bridgeRows"><tr><td colspan="7">Loading…</td></tr></tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="card">
+                    <div class="card-head">
+                        <h3>User tunnels (hidden services &amp; client tunnels) <span id="userTunnelCount" class="note"></span></h3>
+                        <div class="card-head-actions">
+                            <span id="utStatus" class="settings-status" role="status" aria-live="polite"></span>
+                            <button id="utRefreshBtn" class="btn-secondary btn-compact" type="button" title="Refresh user tunnels">Refresh</button>
+                        </div>
+                    </div>
+                    <p class="note card-lead">Static TCP/HTTP server tunnels (eepsites, SSH, Git) and local TCP client tunnels
+                        stored in <code>tunnels.json</code> / <code>tunnels.conf</code>. Changes apply live without restarting the router.</p>
+                    <div class="table-wrap">
+                        <table class="info-table dest-table">
+                            <thead>
+                                <tr>
+                                    <th title="Unique tunnel service name">Name</th>
+                                    <th title="Service type: HTTP server, TCP server, or TCP client">Type</th>
+                                    <th title="Base32 I2P destination address for this tunnel">I2P Address (.b32.i2p)</th>
+                                    <th title="Local TCP endpoint or client destination mapping">Endpoint</th>
+                                    <th title="Active / total connections">Connections</th>
+                                    <th title="Active inbound / outbound tunnels for this service">Tunnels (in/out)</th>
+                                    <th title="Current runtime state or last error">Status</th>
+                                    <th title="Start, stop, or delete this user tunnel">Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody id="userTunnelRows"><tr><td colspan="8">Loading…</td></tr></tbody>
+                        </table>
+                    </div>
+                    <div class="ut-form-grid">
+                        <label class="settings-field">
+                            <span class="settings-label"><span class="settings-key">Name</span></span>
+                            <input id="utName" type="text" placeholder="my-eepsite">
+                        </label>
+                        <label class="settings-field">
+                            <span class="settings-label"><span class="settings-key">Type</span></span>
+                            <select id="utKind">
+                                <option value="http_server">HTTP Server (eepsite)</option>
+                                <option value="server">TCP Server</option>
+                                <option value="client">TCP Client</option>
+                            </select>
+                        </label>
+                        <label class="settings-field">
+                            <span class="settings-label"><span class="settings-key">Local host</span></span>
+                            <input id="utHost" type="text" placeholder="127.0.0.1" value="127.0.0.1">
+                        </label>
+                        <label class="settings-field">
+                            <span class="settings-label"><span class="settings-key">Local port</span></span>
+                            <input id="utPort" type="number" placeholder="8080" min="1" max="65535">
+                        </label>
+                        <label class="settings-field ut-field-wide">
+                            <span class="settings-label"><span class="settings-key">Client destination (.i2p / .b32.i2p)</span></span>
+                            <input id="utDest" type="text" placeholder="example.b32.i2p (client only)">
+                        </label>
+                        <label class="settings-field">
+                            <span class="settings-label"><span class="settings-key">Destination port</span></span>
+                            <input id="utDestPort" type="number" placeholder="0" min="0" max="65535" value="0">
+                        </label>
+                        <label class="settings-field">
+                            <span class="settings-label"><span class="settings-key">Host override (HTTP)</span></span>
+                            <input id="utHostOverride" type="text" placeholder="optional Host header">
+                        </label>
+                    </div>
+                    <div class="settings-actions">
+                        <button id="utAddBtn" class="btn-primary" type="button" title="Create or update user tunnel live">Add / Save Tunnel</button>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Names -->
+            <section id="tab-names" class="tab-content" role="tabpanel" aria-labelledby="nav-names">
+                <div class="card">
+                    <h3>Address book</h3>
+                    <p class="note card-lead">Names from the local <code>hosts.txt</code> plus merged subscriptions. Add a name for a destination: full base64 destination or <code>xxx.b32.i2p</code>.</p>
+                    <div class="ab-form-grid">
+                        <label class="settings-field">
+                            <span class="settings-label" title="Human-readable .i2p host name to assign"><span class="settings-key">name.i2p</span></span>
+                            <input id="abName" type="text" placeholder="mysite.i2p" title="Enter the human-readable domain name ending in .i2p">
+                        </label>
+                        <label class="settings-field">
+                            <span class="settings-label" title="Mapped destination cryptographic address"><span class="settings-key">destination (base64 / b32)</span></span>
+                            <input id="abValue" type="text" placeholder="…base64… or …b32.i2p" title="Enter the full Base64 destination string or .b32.i2p address">
+                        </label>
+                    </div>
+                    <div class="settings-actions">
+                        <button id="abAddBtn" class="btn-primary" type="button" title="Add this name to local hosts.txt address book">Add name</button>
+                        <button id="abReloadBtn" class="btn-secondary" type="button" title="Reload address book from disk">Reload</button>
+                        <button id="abRefreshBtn" class="btn-secondary" type="button" title="Fetch updates from configured subscription feeds">Refresh subscriptions</button>
+                        <span id="abStatus" class="settings-status" role="status" aria-live="polite"></span>
+                    </div>
+                </div>
+                <div class="card">
+                    <h3>Names <span id="abCount" class="note"></span></h3>
+                    <div class="settings-grid ab-filter-row">
+                        <label class="settings-field">
+                            <span class="settings-label" title="Search filter query"><span class="settings-key">filter</span></span>
+                            <input id="abFilter" type="text" placeholder="filter by name or destination…" title="Filter address book entries by host name or destination hash">
+                        </label>
+                    </div>
+                    <div class="table-wrap">
+                        <table class="info-table">
+                            <thead><tr><th title="Domain name in the .i2p namespace">Name</th><th title="Mapped destination cryptographic address">Destination</th><th></th></tr></thead>
+                            <tbody id="abRows"><tr><td colspan="3">Loading…</td></tr></tbody>
+                        </table>
+                    </div>
+                    <div class="ab-pager">
+                        <button id="abPrevBtn" class="btn-secondary" type="button" disabled title="Go to previous page of names">Prev</button>
+                        <span id="abPageInfo" class="ab-page-info">Page 1 of 1</span>
+                        <button id="abNextBtn" class="btn-secondary" type="button" disabled title="Go to next page of names">Next</button>
+                    </div>
+                </div>
+                <div class="card">
+                    <h3>Subscriptions</h3>
+                    <div class="table-wrap">
+                        <table class="info-table">
+                            <thead><tr><th title="Address book subscription feed URL">URL</th><th title="Timestamp of the most recent synchronization attempt">Last fetch</th></tr></thead>
+                            <tbody id="abSubs"><tr><td colspan="2">–</td></tr></tbody>
+                        </table>
+                    </div>
+                </div>
+            </section>
+
+            <!-- NetDB Explorer & Reseed Center -->
+            <section id="tab-netdb" class="tab-content" role="tabpanel" aria-labelledby="nav-netdb">
+                <div class="card">
+                    <h3>NetDB Explorer</h3>
+                    <p class="note card-lead">Look up an entry in the local network database: a 64-character hex
+                        RouterHash (or router public key), a <code>…b32.i2p</code> destination name, or a
+                        <code>…b33.i2p</code> encrypted name. LeaseSet results list their tunnels and
+                        expiry; RouterInfo results list the published transports, caps and the nearest
+                        floodfills.</p>
+                    <div class="netdb-search">
+                        <input id="netdbSearchInput" type="text" spellcheck="false" autocomplete="off"
+                               placeholder="RouterHash (hex), example.b32.i2p or example.b33.i2p"
+                               title="Enter a 64-character hex RouterHash, .b32.i2p destination, or .b33.i2p encrypted address">
+                        <button id="netdbSearchBtn" class="btn-primary" type="button" title="Search local NetDB and display stored entry details">Inspect</button>
+                        <span id="netdbSearchStatus" class="settings-status" role="status" aria-live="polite"></span>
+                    </div>
+                </div>
+                <div id="netdbResults" class="netdb-results"></div>
+
+                <div class="card">
+                    <h3>Reseed Center</h3>
+                    <p class="note card-lead">Bootstrap the network database from the configured reseed servers
+                        (SU3 bundles, verified against the trusted signer certificates). The router also
+                        reseeds on its own when the table is thin; this runs one immediately.</p>
+                    <div class="reseed-toolbar">
+                        <button id="reseedRunBtn" class="btn-primary" type="button" title="Immediately download and verify bootstrap SU3 bundles from reseed servers">Run Reseed Now</button>
+                        <span id="reseedStateBadge" class="net-badge" title="Current reseed bootstrap status">Idle</span>
+                        <span id="reseedStatus" class="settings-status" role="status" aria-live="polite"></span>
+                        <span id="reseedLastSuccess" class="reseed-last"></span>
+                    </div>
+                    <p id="reseedSummary" class="note"></p>
+                    <p id="reseedLocal" class="note hidden"></p>
+                    <h4 class="netdb-section-title">Configured servers</h4>
+                    <div class="table-wrap">
+                        <table class="info-table netdb-table">
+                            <thead><tr><th title="HTTPS URL of the reseed bootstrap server">URL</th><th title="Transport protocol used for the reseed connection">Transport</th></tr></thead>
+                            <tbody id="reseedServers">
+                                <tr><td colspan="2" class="dest-muted">Loading…</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <h4 class="netdb-section-title">Recent attempts</h4>
+                    <div class="table-wrap">
+                        <table class="info-table netdb-table">
+                            <thead><tr><th title="Timestamp of the reseed attempt">When</th><th title="Reseed server or bundle source">Source</th><th title="Target or request type">Target</th><th title="Outcome of the reseed attempt">Result</th><th title="Number of valid RouterInfo descriptors verified and imported">Imported</th><th title="Error details if the reseed attempt failed">Error</th></tr></thead>
+                            <tbody id="reseedAttempts">
+                                <tr><td colspan="6" class="dest-muted">No reseed attempts in this process yet.</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Profiling -->
+            <section id="tab-profiling" class="tab-content" role="tabpanel" aria-labelledby="nav-profiling">
+                <div class="card">
+                    <h3>Peer Profiling</h3>
+                    <div class="peer-summary">
+                        <span title="Total peer profiles stored in memory"><b id="profTotalPeers">-</b> tracked</span>
+                        <span title="Peers with active SSU2 or NTCP2 transport sessions"><b id="profConnectedPeers">-</b> connected</span>
+                        <span title="Peers demonstrating high uptime, low latency, and dependable builds"><b id="profReliablePeers">-</b> reliable</span>
+                        <span title="Average round-trip latency across all active peer sessions">avg RTT <b id="profAvgRtt">-</b></span>
+                        <span title="Tunnel build requests accepted by remote peers"><b id="profTunnelSuccesses">-</b> builds accepted</span>
+                        <span title="Tunnel build requests rejected or timed out"><b id="profTunnelFailures">-</b> declined</span>
+                    </div>
+                    <p class="note">Live peers merged with the profiles tunnel selection uses. The hash is the peer's short session key, the same form the router log prints.</p>
+                    <div class="peer-controls">
+                        <button class="peer-filter active" type="button" data-peer-filter="all" title="Show all known peer profiles">All</button>
+                        <button class="peer-filter" type="button" data-peer-filter="connected" title="Show only peers with active transport connections">Connected</button>
+                        <button class="peer-filter" type="button" data-peer-filter="floodfill" title="Show floodfill routers responsible for NetDB storage">Floodfill</button>
+                        <button class="peer-filter" type="button" data-peer-filter="banned" title="Show peers banned due to protocol violations or unreachability">Banned</button>
+                        <input id="peerSearch" class="peer-search" type="text" placeholder="search by peer hash…" autocomplete="off" title="Filter peers by identity hash prefix or base64">
+                        <select id="peerSort" class="peer-sort" title="Sort peers by most recent activity or lowest latency">
+                            <option value="activity">most recent activity</option>
+                            <option value="rtt">lowest RTT</option>
+                        </select>
+                        <span id="peerCount" class="note"></span>
+                    </div>
+                    <div class="table-wrap">
+                        <table class="info-table peer-table">
+                            <thead>
+                                <tr>
+                                    <th title="Peer identity short hash (session key prefix)">Peer</th>
+                                    <th title="Active transport protocol: SSU2 (UDP) or NTCP2 (TCP)">Transport</th>
+                                    <th>MTU</th>
+                                    <th title="Connection direction: Inbound, Outbound, or Bidirectional">Dir</th>
+                                    <th title="Measured round-trip latency in milliseconds">RTT</th>
+                                    <th title="Advertised bandwidth class capacity (L, M, N, O, P, X)">BW</th>
+                                    <th title="Tunnel build attempts accepted versus declined by this peer">Builds ok / no</th>
+                                    <th title="Peer capabilities and flags: Floodfill, Reliable, Fast, Banned">Flags</th>
+                                </tr>
+                            </thead>
+                            <tbody id="peerRows">
+                                <tr><td colspan="8">Waiting for peers…</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <div class="ab-pager">
+                        <button id="peerPrevBtn" class="btn-secondary" type="button" title="Go to previous page of peers">Prev</button>
+                        <span id="peerPageInfo" class="ab-page-info">Page 1</span>
+                        <button id="peerNextBtn" class="btn-secondary" type="button" title="Go to next page of peers">Next</button>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Logs & On-Demand Diagnostics -->
+            <section id="tab-logs" class="tab-content" role="tabpanel" aria-labelledby="nav-logs">
+                <div class="card">
+                    <h3>Router Log</h3>
+                    <p class="note card-lead">The newest records the router kept in memory (1,000 max), without
+                        opening a multi-gigabyte log file. The level select applies the minimum
+                        severity on the router; the module box narrows the returned rows by target,
+                        for example <code>hooks</code> or <code>web_console</code>.</p>
+                    <div class="logs-toolbar">
+                        <select id="logLevelSelect" title="Minimum severity level filter (ERROR, WARN, INFO, DEBUG, TRACE)">
+                            <option value="">All levels</option>
+                            <option value="ERROR">ERROR</option>
+                            <option value="WARN">WARN and above</option>
+                            <option value="INFO">INFO and above</option>
+                            <option value="DEBUG">DEBUG and above</option>
+                            <option value="TRACE">TRACE and above</option>
+                        </select>
+                        <input id="logModuleFilter" type="text" spellcheck="false" autocomplete="off"
+                               placeholder="Filter by module…"
+                               title="Filter log records by source module path (e.g. ssu2, tunnel, netdb)">
+                        <button id="logRefreshBtn" class="btn-secondary" type="button" title="Refresh in-memory log buffer">Refresh</button>
+                        <a id="diagDownload" class="btn-primary logs-download"
+                           href="/api/diagnostics/export"
+                           download="i2p-router-diagnostics.json"
+                           title="Version, uptime, queue and tunnel counters plus the log above, as one JSON file">Download Diagnostic Bundle</a>
+                        <span id="logStatus" class="settings-status" role="status" aria-live="polite"></span>
+                    </div>
+                    <p id="logSummary" class="logs-last"></p>
+                    <div class="logs-scroll">
+                        <table class="info-table logs-table">
+                            <thead>
+                                <tr>
+                                    <th title="Local timestamp of the log event">Time</th>
+                                    <th title="Log severity level: ERROR, WARN, INFO, DEBUG, or TRACE">Level</th>
+                                    <th title="Originating Rust module of the log statement">Module</th>
+                                    <th title="Log message content">Message</th>
+                                </tr>
+                            </thead>
+                            <tbody id="logRows">
+                                <tr><td colspan="4" class="dest-muted">Loading…</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <p class="note card-footnote">Newest first. The bundle contains the counters, the tunnel pool
+                        counts and the records above — no private keys, no addresses.</p>
+                </div>
+
+                <div class="card">
+                    <h3>On-Demand Diagnostics</h3>
+                    <p class="note card-lead">Profiling groups are off by default so steady-state traffic pays zero clock reads or extra atomics. Enable specific groups with a monotonic auto-disable TTL, or pull a one-shot state snapshot below without toggling profiling.</p>
+                    <div class="diag-toolbar">
+                        <label for="diagTtlSelect">Auto-disable TTL:</label>
+                        <select id="diagTtlSelect" title="Monotonic auto-disable TTL applied to enabled groups">
+                            <option value="300">5 min</option>
+                            <option value="900">15 min</option>
+                            <option value="1800">30 min</option>
+                            <option value="3600" selected>1 hour</option>
+                            <option value="21600">6 hours</option>
+                            <option value="0">No TTL</option>
+                        </select>
+                        <button id="diagApplyBtn" class="btn-primary" type="button" title="Enable newly checked groups and disable unchecked ones without extending unrelated TTLs">Apply Groups</button>
+                        <button id="diagRenewBtn" class="btn-secondary" type="button" title="Explicitly renew TTL for all currently checked groups">Renew TTL</button>
+                        <button id="diagRefreshBtn" class="btn-secondary" type="button" title="Refresh diagnostics status and profiling slices">Refresh</button>
+                        <button id="diagResetBtn" class="btn-danger-subtle" type="button" title="Reset Category 4 counters and window baselines for checked groups">Reset Selected</button>
+                        <button id="diagDisableAllBtn" class="btn-danger-subtle" type="button" title="Disable all profiling groups (freezes and keeps last window readable)">Disable All</button>
+                        <label class="diag-check"><input type="checkbox" id="diagShowAllCb"> Include closed/last windows</label>
+                        <span id="diagStatus" class="settings-status" role="status" aria-live="polite"></span>
+                    </div>
+                    <div class="table-wrap">
+                        <table class="info-table diag-table">
+                            <thead>
+                                <tr>
+                                    <th title="Select profiling group for Apply, Renew, or Reset">Select</th>
+                                    <th title="Diagnostics profiling group name">Group</th>
+                                    <th title="Whether the profiling group is currently active">State</th>
+                                    <th title="Remaining monotonic auto-disable time-to-live">TTL Left</th>
+                                    <th title="Sampling window generation counter">Window Gen</th>
+                                </tr>
+                            </thead>
+                            <tbody id="diagGroupRows">
+                                <tr><td colspan="5" class="dest-muted">Open tab or click Refresh…</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <div class="diag-state-bar">
+                        <span class="diag-state-label">Pull State (on-demand GET):</span>
+                        <div class="diag-state-grid">
+                            <label class="diag-check"><input type="checkbox" class="diag-state-cb" value="netdb_age"> netdb_age</label>
+                            <label class="diag-check"><input type="checkbox" class="diag-state-cb" value="netdb_memory"> netdb_memory</label>
+                            <label class="diag-check"><input type="checkbox" class="diag-state-cb" value="forward_queue"> forward_queue</label>
+                            <label class="diag-check"><input type="checkbox" class="diag-state-cb" value="ssu2_send_queue"> ssu2_send_queue</label>
+                            <label class="diag-check"><input type="checkbox" class="diag-state-cb" value="ssu2_mtu"> ssu2_mtu</label>
+                            <label class="diag-check"><input type="checkbox" class="diag-state-cb" value="streaming_outbox"> streaming_outbox</label>
+                            <label class="diag-check"><input type="checkbox" class="diag-state-cb" value="streaming_mtu"> streaming_mtu</label>
+                            <label class="diag-check"><input type="checkbox" class="diag-state-cb" value="profiling_summary"> profiling_summary</label>
+                            <label class="diag-check"><input type="checkbox" class="diag-state-cb" value="tunnels"> tunnels</label>
+                        </div>
+                        <button id="diagFetchStateBtn" class="btn-secondary" type="button" title="Fetch selected one-shot state slices together with profiling data">Fetch Snapshot</button>
+                    </div>
+                    <pre id="diagOutput" class="diag-output">{}</pre>
+                </div>
+            </section>
+
+            <!-- Settings -->
+            <section id="tab-settings" class="tab-content" role="tabpanel" aria-labelledby="nav-settings">
+                <div class="card">
+                    <h3>Router Settings</h3>
+                    <p class="note card-lead">All settings are saved to <code>config.json</code>. They apply live where possible; listener/bind fields need a router restart.</p>
+                    <div id="settingsForm" class="settings-form">Loading…</div>
+                    <div class="settings-pools">
+                        <h4>Tunnel pools &amp; hops (live)</h4>
+                        <div class="table-wrap">
+                            <table class="info-table pool-table">
+                                <thead>
+                                    <tr>
+                                        <th title="Tunnel pool identifier (e.g. exploratory, client)">Pool</th>
+                                        <th title="Pool type: Inbound, Outbound, or Exploratory">Type</th>
+                                        <th title="Operational outbound and inbound tunnels currently available">Active out/in</th>
+                                        <th title="Target number of active tunnels maintained by this pool">Target</th>
+                                        <th title="Number of intermediate hops configured for outbound/inbound tunnels">Hops out/in</th>
+                                        <th title="Tunnels currently in progress of building to reach target capacity">Pending out/in</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="tunnelPoolsBody">
+                                    <tr><td colspan="6">Waiting for status…</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="note transit-info" id="transitInfo">Transit tunnels: -</p>
+                    </div>
+                    <div class="settings-actions settings-actions-sticky">
+                        <button id="settingsSaveBtn" class="btn-primary" type="button" title="Save configuration changes to config.json">Save settings</button>
+                        <button id="settingsReloadBtn" class="btn-secondary" type="button" title="Reload configuration from config.json without restarting">Reload</button>
+                        <span id="settingsStatus" class="settings-status" role="status" aria-live="polite"></span>
+                    </div>
+                </div>
+                <div class="card actions-card">
+                    <h3>Restart</h3>
+                    <p class="note">Shut down and start the router again to apply listener (bind/port/data-dir) changes.</p>
+                    <button id="settingsShutdownBtn" class="btn-danger" type="button" title="Shut down the router process safely">Shutdown router</button>
+                </div>
+            </section>
+        </main>
+
+        <footer>
+            <p>I2P Rust Router v<span id="footerVersion">-</span> · floodfill-ready · <span class="footer-accent">damascus</span></p>
+        </footer>
+    </div>
+
+    <script src="/script.js"></script>
+</body>
+</html>

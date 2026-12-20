@@ -1,0 +1,53 @@
+name: "i2p-router"
+arch: "${ARCH}"
+platform: "linux"
+version: "${VERSION}"
+section: "net"
+priority: "optional"
+maintainer: "i2p-rust contributors <noreply@github.com>"
+description: "Clean-room Rust implementation of an I2P router"
+vendor: "i2p-rust contributors"
+homepage: "https://github.com/i2p-rust/i2p-rust"
+license: "BSD-3-Clause"
+
+contents:
+  - src: "${BIN_PATH}"
+    dst: "/usr/bin/i2p-router"
+    file_info:
+      mode: 0755
+
+  - src: "packaging/linux/i2p-router.service"
+    dst: "/lib/systemd/system/i2p-router.service"
+    file_info:
+      mode: 0644
+
+  - src: "crates/i2p-router/certs/reseed"
+    dst: "/usr/share/i2p-router/certs/reseed"
+    type: tree
+
+  - src: "crates/i2p-router/certs/family"
+    dst: "/usr/share/i2p-router/certs/family"
+    type: tree
+
+  - src: "README.md"
+    dst: "/usr/share/doc/i2p-router/README.md"
+    file_info:
+      mode: 0644
+
+  - src: "LICENSE"
+    dst: "/usr/share/doc/i2p-router/LICENSE"
+    file_info:
+      mode: 0644
+
+overrides:
+  deb:
+    depends:
+      - "libc6 (>= 2.35)"
+      - "libssl3 | libssl3t64"
+  rpm:
+    depends:
+      - "openssl-libs >= 3.0"
+
+scripts:
+  postinstall: "packaging/linux/postinstall.sh"
+  preremove: "packaging/linux/preremove.sh"

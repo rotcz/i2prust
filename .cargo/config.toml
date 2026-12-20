@@ -1,0 +1,15 @@
+# Cargo behaviour for this workspace.
+#
+# Rust 1.100 stabilized min-publish-age-aware resolution (dependency
+# "cooldowns"): a freshly published version is passed over until it has rested
+# long enough in the world, which closes the small window in which a
+# compromised release might still be live and unspoken of. Malicious crates are
+# usually noticed within hours or days, so three days cost little to a project
+# that pins its dependencies in Cargo.lock and does not chase every point
+# release.
+#
+# When a fix cannot wait for that interval, override it for one update:
+#   $env:CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE = "allow"
+#   cargo update <crate> --precise <version>
+[registry]
+global-min-publish-age = "1 days"

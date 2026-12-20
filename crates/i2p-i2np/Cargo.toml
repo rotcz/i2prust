@@ -1,0 +1,42 @@
+[package]
+name = "i2p-i2np"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+spec-tunnels = []
+# Opt-in only, a deprecated placeholder for the ElGamal-style tunnel build
+# stub; neither the default nor `spec-tunnels` enables it.
+legacy-spec-tunnel-build = []
+# Test-only: count the payload copies that I2npMessage::clone makes on the
+# calling thread (msg::copy_probe). i2p-router's dev-dependencies enable it so
+# that the SSU2 pump test can prove the normal send path hands the message
+# over by ownership. No production build enables it.
+copy-probe = []
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+bytes = { workspace = true }
+tracing = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+hkdf = { workspace = true }
+x25519-dalek = { workspace = true }
+aes = { workspace = true }
+zeroize = { workspace = true }
+cbc = { workspace = true }
+cipher = { workspace = true }
+chacha20poly1305 = { workspace = true }
+flate2 = "1.0"
+i2p-crypto = { path = "../i2p-crypto" }
+[dev-dependencies]
+criterion = { workspace = true }
+i2p-core = { path = "../i2p-core" }
+
+[[bench]]
+name = "garlic"
+harness = false

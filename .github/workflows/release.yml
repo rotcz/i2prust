@@ -1,0 +1,292 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version override (defaults to Cargo.toml version + short SHA)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  NFPM_VERSION: "2.41.3"
+  WIX_VERSION: "5.0.2"
+
+jobs:
+  linux:
+    name: linux (${{ matrix.arch }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            deb_arch: amd64
+            target: x86_64-unknown-linux-gnu
+            cross: false
+          - arch: aarch64
+            deb_arch: arm64
+            target: aarch64-unknown-linux-gnu
+            cross: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+          else
+            BASE="$(grep -m1 '^version' crates/i2p-router/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+            VERSION="${BASE}-dev.${GITHUB_SHA::7}"
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install toolchain dependencies (x86_64)
+        if: ${{ !matrix.cross }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+
+      - name: Install cross-compile dependencies (aarch64)
+        if: ${{ matrix.cross }}
+        run: |
+          sudo dpkg --add-architecture arm64
+          sudo sed -i -E 's/^deb (http)/deb [arch=amd64] \1/' /etc/apt/sources.list
+          sudo tee /etc/apt/sources.list.d/arm64-ports.list >/dev/null <<'EOF'
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy main restricted universe multiverse
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-updates main restricted universe multiverse
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-security main restricted universe multiverse
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
+            pkg-config \
+            libssl-dev:arm64
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-${{ matrix.arch }}
+
+      - name: Build release-max (x86_64)
+        if: ${{ !matrix.cross }}
+        run: cargo build --profile release-max --locked -p i2p-router --target ${{ matrix.target }}
+
+      - name: Build release-max (aarch64)
+        if: ${{ matrix.cross }}
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_PATH: /usr/lib/aarch64-linux-gnu/pkgconfig
+        run: cargo build --profile release-max --locked -p i2p-router --target ${{ matrix.target }}
+
+      - name: Install nfpm
+        run: |
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin nfpm
+          nfpm --version
+
+      - name: Package tar.gz, deb, rpm
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          ARCH: ${{ matrix.deb_arch }}
+          TARGET: ${{ matrix.target }}
+          ARCH_NAME: ${{ matrix.arch }}
+        run: |
+          mkdir -p dist
+          export BIN_PATH="target/${TARGET}/release-max/i2p-router"
+
+          STAGE="stage/i2p-router-${VERSION}-linux-${ARCH_NAME}"
+          mkdir -p "${STAGE}/certs/reseed" "${STAGE}/certs/family"
+          install -m 0755 "${BIN_PATH}" "${STAGE}/i2p-router"
+          install -m 0644 packaging/linux/i2p-router.service "${STAGE}/i2p-router.service"
+          cp crates/i2p-router/certs/reseed/*.crt "${STAGE}/certs/reseed/"
+          cp crates/i2p-router/certs/family/*.crt "${STAGE}/certs/family/"
+          install -m 0644 README.md "${STAGE}/README.md"
+          install -m 0644 LICENSE "${STAGE}/LICENSE"
+          tar -C stage -czf "dist/i2p-router-${VERSION}-linux-${ARCH_NAME}.tar.gz" \
+            "i2p-router-${VERSION}-linux-${ARCH_NAME}"
+
+          nfpm package --config packaging/nfpm.yaml --packager deb --target "dist/i2p-router_${VERSION}_${ARCH}.deb"
+          nfpm package --config packaging/nfpm.yaml --packager rpm --target "dist/i2p-router-${VERSION}.${ARCH_NAME}.rpm"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    name: windows (x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute version
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $ver = $env:GITHUB_REF_NAME.Substring(1)
+          } elseif ('${{ inputs.version }}' -ne '') {
+            $ver = '${{ inputs.version }}'
+          } else {
+            $line = Select-String -Path crates/i2p-router/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+            $base = $line.Matches[0].Groups[1].Value
+            $ver = "$base-dev.$($env:GITHUB_SHA.Substring(0, 7))"
+          }
+          $msiVer = ($ver -split '[-+]')[0]
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "msi_version=$msiVer" >> $env:GITHUB_OUTPUT
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows-x86_64
+
+      - name: Build release-max (static CRT)
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --profile release-max --locked -p i2p-router
+
+      - name: Install WiX v5
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          wix --version
+
+      - name: Package zip and msi
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          MSI_VERSION: ${{ steps.ver.outputs.msi_version }}
+        run: |
+          $stage = Join-Path $PWD "stage"
+          $dist = Join-Path $PWD "dist"
+          New-Item -ItemType Directory -Force -Path "$stage\certs\reseed", "$stage\certs\family", $dist | Out-Null
+          Copy-Item "target\release-max\i2p-router.exe" "$stage\i2p-router.exe"
+          Copy-Item "crates\i2p-router\certs\reseed\*.crt" "$stage\certs\reseed\"
+          Copy-Item "crates\i2p-router\certs\family\*.crt" "$stage\certs\family\"
+          Copy-Item "README.md" "$stage\README.md"
+          Copy-Item "LICENSE" "$stage\LICENSE"
+
+          Compress-Archive -Path "$stage\*" -DestinationPath "$dist\i2p-router-$($env:VERSION)-windows-x86_64.zip" -Force
+
+          wix build packaging/windows/i2p-router.wxs `
+            -arch x64 `
+            -d "Version=$($env:MSI_VERSION)" `
+            -d "StageDir=$stage" `
+            -o "$dist\i2p-router-$($env:VERSION)-windows-x86_64.msi"
+          Get-ChildItem $dist | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  freebsd:
+    name: freebsd (14.2 amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+          else
+            BASE="$(grep -m1 '^version' crates/i2p-router/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+            VERSION="${BASE}-dev.${GITHUB_SHA::7}"
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build and package inside FreeBSD 14.2 VM
+        uses: vmactions/freebsd-vm@v1
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        with:
+          release: '14.2'
+          mem: 6144
+          envs: VERSION
+          usesh: true
+          copyback: true
+          prepare: |
+            pkg install -y curl pkgconf
+          run: |
+            set -eu
+            export CARGO_INCREMENTAL=0
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+            export PATH="${HOME}/.cargo/bin:${PATH}"
+            rustc --version
+            cargo build --profile release-max --locked -p i2p-router
+            sh packaging/freebsd/build_pkg.sh "${VERSION}" target/release-max/i2p-router dist
+            ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-freebsd14-amd64
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: [linux, windows, freebsd]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload combined release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

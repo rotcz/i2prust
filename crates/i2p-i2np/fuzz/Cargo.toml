@@ -1,0 +1,21 @@
+[package]
+name = "i2p-i2np-fuzz"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[package.metadata]
+fuzz = true
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
+i2p-i2np = { path = ".." }
+
+[[bin]]
+name = "msg_decode"
+path = "fuzz_targets/msg_decode.rs"
+
+[[bin]]
+name = "garlic_clove"
+path = "fuzz_targets/garlic_clove.rs"
