@@ -3,7 +3,7 @@ use std::path::Path;
 
 pub(super) fn configure_open_options(_opts: &mut std::fs::OpenOptions) {}
 
-pub(super) fn tighten_permissions_before_write(_path: &Path) -> io::Result<()> {
+pub(super) fn tighten_permissions_before_write(_file: &std::fs::File, _path: &Path) -> io::Result<()> {
     Ok(())
 }
 

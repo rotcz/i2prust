@@ -46,32 +46,75 @@ pub struct Igd {
 
 /// Splits an HTTP URL of the form `host[:port][/path]` into `(host, port, path)`,
 /// taking port 80 when no port is named and `/` when the path is empty.
+///
+/// Rejects control characters (including CR/LF), whitespace, fragments (`#`),
+/// and userinfo (`@`) so parsed URL components can never inject HTTP headers or
+/// smuggle requests when interpolated into `http_get` / `soap_post`.
 pub fn split_url(url: &str) -> Result<(String, u16, String)> {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        bail!("control or whitespace character in URL");
+    }
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| anyhow!("unsupported URL scheme in {url}"))?;
+    if rest.contains('#') {
+        bail!("fragment not allowed in UPnP URL");
+    }
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>()?),
-        None => (hostport.to_string(), 80),
+    if hostport.is_empty() || hostport.contains('@') {
+        bail!("invalid authority in URL");
+    }
+    let (host, port) = if let Some(after_lbracket) = hostport.strip_prefix('[') {
+        let (h, tail) = after_lbracket
+            .split_once(']')
+            .ok_or_else(|| anyhow!("unclosed IPv6 literal in URL"))?;
+        let port = if tail.is_empty() {
+            80
+        } else if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>()?
+        } else {
+            bail!("unexpected suffix after IPv6 literal in URL");
+        };
+        (h.to_string(), port)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse::<u16>()?),
+            None => (hostport.to_string(), 80),
+        }
     };
+    if host.is_empty() || port == 0 {
+        bail!("empty host or zero port in URL");
+    }
     Ok((host, port, path.to_string()))
 }
 
 /// Resolves a possibly relative URL against the base HTTP URL, preserving the base host
-/// and any non-default port.
+/// and any non-default port. Validates the resulting URL through [`split_url`] so
+/// CRLF/whitespace/control characters in `rel` are rejected immediately.
 pub fn resolve_url(base: &str, rel: &str) -> Result<String> {
+    if rel.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        bail!("control or whitespace character in relative URL");
+    }
     if rel.starts_with("http://") {
+        let _ = split_url(rel)?;
         return Ok(rel.to_string());
+    }
+    if rel.contains("://") {
+        bail!("unsupported URL scheme in relative controlURL");
     }
     let (host, port, base_path) = split_url(base)?;
     let port_part = if port == 80 {
         String::new()
     } else {
         format!(":{port}")
+    };
+    let host_part = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
     };
     let path = if rel.starts_with('/') {
         rel.to_string()
@@ -80,7 +123,27 @@ pub fn resolve_url(base: &str, rel: &str) -> Result<String> {
         let dir = base_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("/");
         format!("{dir}/{rel}")
     };
-    Ok(format!("http://{host}{port_part}{path}"))
+    let resolved = format!("http://{host_part}{port_part}{path}");
+    let _ = split_url(&resolved)?;
+    Ok(resolved)
+}
+
+/// Validates that a resolved UPnP `controlURL` stays bound to the exact LAN
+/// gateway IP literal and port that served the validated SSDP `LOCATION`.
+///
+/// Without this check, a rogue LAN SSDP responder can serve an XML description
+/// whose `<controlURL>` points to `http://127.0.0.1:7650/...` (loopback SSRF).
+pub fn control_url_allowed(location: &str, control_url: &str) -> bool {
+    let Ok((loc_host, loc_port, _)) = split_url(location) else {
+        return false;
+    };
+    let Ok((ctl_host, ctl_port, _)) = split_url(control_url) else {
+        return false;
+    };
+    let (Ok(loc_ip), Ok(ctl_ip)) = (loc_host.parse::<IpAddr>(), ctl_host.parse::<IpAddr>()) else {
+        return false;
+    };
+    ctl_ip == loc_ip && ctl_port == loc_port && is_lan_gateway(ctl_ip)
 }
 
 // This section gathers the small HTTP and SOAP primitives used to talk to the gateway.
@@ -124,6 +187,11 @@ pub async fn soap_post(
     body: &str,
     timeout: Duration,
 ) -> Result<String> {
+    if service_type.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || action.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        bail!("control or whitespace character in SOAPAction");
+    }
     let (host, port, path) = split_url(control_url)?;
     let mut sock =
         tokio::time::timeout(timeout, TcpStream::connect((host.as_str(), port))).await??;
@@ -325,12 +393,21 @@ pub fn ssdp_location_allowed(location: &str, src: IpAddr) -> bool {
     }
 }
 
-/// Reports whether an address is private or link-local, the kind a LAN gateway can
-/// legitimately own.
+/// Reports whether an address is an RFC1918 private LAN gateway or a
+/// non-metadata IPv6 local gateway.
+///
+/// IPv4 link-local (`169.254.0.0/16`) and the AWS IPv6 metadata address
+/// (`fd00:ec2::254`) are explicitly rejected so a spoofed SSDP response on a
+/// shared L2 bridge cannot coerce the router into issuing GET/SOAP requests to
+/// cloud instance metadata services (IMDS).
 fn is_lan_gateway(ip: IpAddr) -> bool {
+    const AWS_IMDS_V6: std::net::Ipv6Addr =
+        std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
     match ip {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
-        IpAddr::V6(v6) => v6.is_unique_local() || v6.is_unicast_link_local(),
+        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V6(v6) => {
+            v6 != AWS_IMDS_V6 && (v6.is_unique_local() || v6.is_unicast_link_local())
+        }
     }
 }
 
@@ -429,6 +506,9 @@ pub async fn discover_igd(timeout: Duration) -> Result<Igd> {
     let (service_type, control) = parse_control_url(&description)
         .ok_or_else(|| anyhow!("no WAN IP connection service in IGD description"))?;
     let control_url = resolve_url(&location, &control)?;
+    if !control_url_allowed(&location, &control_url) {
+        bail!("refused UPnP controlURL outside validated IGD endpoint");
+    }
     Ok(Igd {
         service_type,
         control_url,

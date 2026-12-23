@@ -22,6 +22,23 @@ fn replaces_existing_file_and_leaves_no_temp() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn ignores_preexisting_predictable_tmp_file_and_succeeds() {
+    let dir = temp_dir("predictable");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("keys.json");
+    // Simulate a pre-created file at the old predictable `.name.tmp<pid>` name;
+    // `write_secret` must create a fresh randomized temp file via `create_new`
+    // and never touch or overwrite the decoy.
+    let decoy = dir.join(format!(".keys.json.tmp{}", std::process::id()));
+    std::fs::write(&decoy, b"decoy").unwrap();
+
+    write_secret(&path, b"real-secret").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"real-secret");
+    assert_eq!(std::fs::read(&decoy).unwrap(), b"decoy");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn file_is_owner_only_even_if_it_existed_as_0644() {

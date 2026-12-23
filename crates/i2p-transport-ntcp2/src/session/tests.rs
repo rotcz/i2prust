@@ -218,7 +218,7 @@ async fn expired_inbound_i2np_is_counted_dropped() {
             &mut send_mask,
             recv_mask,
             &mut rx,
-            Some(inbound_tx),
+            Some(InboundSender::Raw(inbound_tx)),
             None,
             None,
             false,
@@ -796,6 +796,85 @@ fn session_backlog_reports_a_stalled_write_and_clears() {
     assert!(
         backlog.write_started_ms.load(Ordering::Relaxed) == 0,
         "dropping the guard clears the stall mark"
+    );
+}
+
+#[test]
+fn session_backlog_keepalive_request_consumes_once() {
+    let backlog = SessionBacklog::new();
+    assert!(!backlog.take_keepalive_requested());
+    backlog.request_keepalive();
+    assert!(backlog.take_keepalive_requested());
+    assert!(
+        !backlog.take_keepalive_requested(),
+        "keepalive request must be consumed once"
+    );
+}
+
+/// Dropping the last outbound sender closes `run_session_io` immediately and
+/// transmits a clean `Termination(reason = 2)` frame to the remote side instead
+/// of leaving a zombie TCP socket open until the 120 s idle timeout.
+#[tokio::test]
+async fn dropping_session_sender_closes_ntcp2_io_and_sends_termination() {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::ChaCha20Poly1305;
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut server_stream, _) = listener.accept().await.unwrap();
+
+    let send_key = [0x11u8; 32];
+    let recv_key = [0x22u8; 32];
+    let mut send_mask = SipLenMask::from_sipkeys(&[0x33u8; 32]);
+    let mut server_recv_mask = SipLenMask::from_sipkeys(&[0x33u8; 32]);
+    let recv_mask = SipLenMask::from_sipkeys(&[0x66u8; 32]);
+    let (tx, mut rx) = mpsc::channel::<I2npOutbound>(4);
+    let backlog = SessionBacklog::new();
+
+    let io_task = tokio::spawn(async move {
+        run_session_io(
+            client_stream,
+            &send_key,
+            &recv_key,
+            &mut send_mask,
+            recv_mask,
+            &mut rx,
+            None,
+            None,
+            None,
+            true,
+            &backlog,
+        )
+        .await
+    });
+
+    // Dropping `tx` simulates `RouterContext::close_ntcp2_session` / route replacement.
+    drop(tx);
+
+    let res = tokio::time::timeout(Duration::from_secs(2), io_task)
+        .await
+        .expect("run_session_io must exit promptly when tx is dropped")
+        .expect("task join");
+    assert!(res.is_ok());
+
+    // The remote end must have received an encrypted Termination(reason = 2) frame.
+    let mut len_bytes = [0u8; 2];
+    server_stream.read_exact(&mut len_bytes).await.unwrap();
+    let frame_len = (u16::from_be_bytes(len_bytes) ^ server_recv_mask.next_mask()) as usize;
+    let mut enc = vec![0u8; frame_len];
+    server_stream.read_exact(&mut enc).await.unwrap();
+    let cipher = ChaCha20Poly1305::new((&send_key).into());
+    let mut nonce = [0u8; 12];
+    nonce[4..].copy_from_slice(&0u64.to_le_bytes());
+    let plain = cipher.decrypt((&nonce).into(), enc.as_ref()).unwrap();
+    let blocks = blocks::parse_blocks(&plain).unwrap();
+    assert!(
+        blocks
+            .iter()
+            .any(|b| matches!(b, blocks::Block::Termination { reason: 2, .. })),
+        "expected Termination(reason = 2) block on channel drop, got {blocks:?}"
     );
 }
 

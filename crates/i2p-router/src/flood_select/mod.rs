@@ -128,39 +128,35 @@ pub(crate) async fn rank_floodfills(
         return Vec::new();
     }
     let candidates = netdb
-        .closest_floodfills(target, want + SLACK + excluded.len().min(8))
+        .closest_floodfill_hashes(target, want + SLACK + excluded.len().min(8))
         .await;
-    let mut healthy: Vec<RouterInfo> = Vec::with_capacity(want);
-    let mut fallback: Vec<RouterInfo> = Vec::new();
+    let mut healthy: Vec<[u8; 32]> = Vec::with_capacity(want);
+    let mut fallback: Vec<[u8; 32]> = Vec::new();
     let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(candidates.len());
-    for ri in candidates {
-        let hash = *ri.identity.ident_hash();
+    for hash in candidates {
         if excluded.contains(&hash) || !seen.insert(hash) {
             continue;
         }
-        if hint.contains(ri.identity.ident_hash()) {
-            fallback.push(ri);
+        if hint.contains(&hash) {
+            fallback.push(hash);
         } else {
-            healthy.push(ri);
+            healthy.push(hash);
         }
     }
     // Distance order is preserved inside both lists: healthy peers always receive the
     // first chance at the available slots, and hinted peers fill only what remains. The
     // healthy list is kept whole because the live re-check below may demote one of its
     // first `want` entries, leaving the next candidate to take that vacated place.
-    let mut picked: Vec<RouterInfo> = Vec::with_capacity(want);
-    let mut demoted: Vec<RouterInfo> = Vec::new();
-    for ri in healthy.into_iter().chain(fallback) {
+    let mut picked: Vec<[u8; 32]> = Vec::with_capacity(want);
+    let mut demoted: Vec<[u8; 32]> = Vec::new();
+    for hash in healthy.into_iter().chain(fallback) {
         if picked.len() == want {
             break;
         }
-        if profiles
-            .flood_avoid_now(ri.identity.ident_hash())
-            .await
-        {
-            demoted.push(ri);
+        if profiles.flood_avoid_now(&hash).await {
+            demoted.push(hash);
         } else {
-            picked.push(ri);
+            picked.push(hash);
         }
     }
     // When the bounded near pool has not filled the request, the remaining slots
@@ -170,7 +166,7 @@ pub(crate) async fn rank_floodfills(
         let mut covered: HashSet<[u8; 32]> = picked
             .iter()
             .chain(demoted.iter())
-            .map(|ri| *ri.identity.ident_hash())
+            .copied()
             .collect();
         covered.extend(seen);
         let rest: Vec<[u8; 32]> = netdb
@@ -182,9 +178,7 @@ pub(crate) async fn rank_floodfills(
         let dht_key = daily_routing_key(target);
         let need = want - picked.len() - demoted.len();
         for hash in find_closest(&dht_key, &rest, need) {
-            if let Some(ri) = netdb.get(&hash).await {
-                demoted.push(ri);
-            }
+            demoted.push(hash);
         }
     }
     // The selector never starves: on a thin NetDB, asking a demoted peer is better
@@ -193,7 +187,18 @@ pub(crate) async fn rank_floodfills(
         let need = want - picked.len();
         picked.extend(demoted.into_iter().take(need));
     }
+    // Decode/fetch `RouterInfo` only for the final `want` selected winners,
+    // preserving their exact ranked order.
+    let mut by_hash: std::collections::HashMap<[u8; 32], RouterInfo> = netdb
+        .get_many(&picked)
+        .await
+        .into_iter()
+        .map(|ri| (*ri.identity.ident_hash(), ri))
+        .collect();
     picked
+        .into_iter()
+        .filter_map(|h| by_hash.remove(&h))
+        .collect()
 }
 
 #[cfg(test)]

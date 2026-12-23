@@ -145,6 +145,21 @@ fn ssdp_location_must_match_the_respondent() {
         ipv4(127, 0, 0, 1)
     ));
     assert!(!ssdp_location_allowed("https://192.168.31.1/x.xml", gateway));
+    // Cloud metadata endpoints and IPv4 link-local (169.254.0.0/16) must never
+    // be accepted as UPnP gateways, preventing spoofed-SSDP IMDS SSRF on shared
+    // VM bridges.
+    assert!(!ssdp_location_allowed(
+        "http://169.254.169.254/latest/meta-data/",
+        ipv4(169, 254, 169, 254)
+    ));
+    assert!(!ssdp_location_allowed(
+        "http://169.254.170.2/v2/credentials",
+        ipv4(169, 254, 170, 2)
+    ));
+    assert!(!ssdp_location_allowed(
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "fd00:ec2::254".parse().unwrap()
+    ));
 }
 
 /// A UPnP action failure arrives as HTTP 500 with the real reason in the SOAP fault
@@ -274,4 +289,57 @@ fn soap_bodies_are_well_formed() {
     assert!(m.contains("AddPortMapping"));
     assert!(m.contains("<NewProtocol>UDP</NewProtocol>"));
     assert!(m.contains("<NewInternalClient>192.168.1.5</NewInternalClient>"));
+}
+
+#[test]
+fn upnp_url_blocks_crlf_injection_userinfo_and_loopback_ssrf() {
+    let location = "http://192.168.1.1:5000/rootDesc.xml";
+
+    // Legitimate relative and same-endpoint control URLs are allowed.
+    let rel = resolve_url(location, "/upnp/control/WANIPConn1").expect("valid relative");
+    assert!(control_url_allowed(location, &rel));
+    assert!(control_url_allowed(
+        location,
+        "http://192.168.1.1:5000/ctl/IPConn"
+    ));
+
+    // Loopback SSRF (e.g. targeting the web console at 127.0.0.1:7650) is blocked.
+    assert!(!control_url_allowed(
+        location,
+        "http://127.0.0.1:7650/api/shutdown"
+    ));
+    // Different LAN IP, different port, public IP, and DNS hostnames are blocked.
+    assert!(!control_url_allowed(
+        location,
+        "http://192.168.1.2:5000/ctl/IPConn"
+    ));
+    assert!(!control_url_allowed(
+        location,
+        "http://192.168.1.1:80/admin"
+    ));
+    assert!(!control_url_allowed(
+        location,
+        "http://93.184.216.7:5000/ctl"
+    ));
+    assert!(!control_url_allowed(
+        location,
+        "http://localhost:7650/api/shutdown"
+    ));
+
+    // CRLF / space / control-character injection and userinfo are rejected by split_url & resolve_url.
+    for evil in [
+        "http://127.0.0.1:7650/api/shutdown HTTP/1.1\r\nHost: 127.0.0.1:7650\r\n\r\n{\"immediate\":true}",
+        "http://192.168.1.1:5000/ctl\r\nX-Injected: 1",
+        "http://192.168.1.1:5000/ctl\nX-Injected: 1",
+        "http://192.168.1.1:5000/ctl with space",
+        "http://user@192.168.1.1:5000/ctl",
+        "http://192.168.1.1:5000/ctl#frag",
+    ] {
+        assert!(split_url(evil).is_err(), "split_url must reject {evil:?}");
+        assert!(
+            resolve_url(location, evil).is_err(),
+            "resolve_url must reject {evil:?}"
+        );
+    }
+    assert!(resolve_url(location, "/ctl\r\nHost: 127.0.0.1:7650").is_err());
 }

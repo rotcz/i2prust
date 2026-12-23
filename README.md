@@ -63,6 +63,11 @@ $env:RUSTFLAGS = "-C target-feature=+crt-static"
 cargo build --profile release-max -p i2p-router
 ```
 
+To build the release packages locally (Linux `.tar.gz`/`.deb`/`.rpm`, Windows
+`.zip`/`.msi`, FreeBSD `.tar.gz`/`.pkg`) without GitHub Actions, run the
+per-OS scripts under [`packaging/`](packaging/README.md); they mirror the
+release workflow and write the artifacts to `dist/`.
+
 ### Runtime files
 
 Keep `certs/reseed/*.crt` and `certs/family/*.crt` (from `crates/i2p-router/certs/`) next to the working directory when running the binary standalone. Release packages and installers place them automatically in the service working directory.

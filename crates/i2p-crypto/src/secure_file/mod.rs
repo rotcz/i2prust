@@ -43,15 +43,48 @@ pub fn write_secret<P: AsRef<Path>>(path: P, data: &[u8]) -> std::io::Result<()>
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "secret".to_string());
-    let tmp = path.with_file_name(format!(".{}.tmp{}", file_name, std::process::id()));
 
+    // Create a brand-new temporary file with an unpredictable CSPRNG suffix
+    // using `create_new(true)` (`O_CREAT | O_EXCL` on Unix, `CREATE_NEW` on
+    // Windows) so a local attacker cannot pre-create a symlink/junction at a
+    // predictable `.tmp<pid>` name.
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     platform::configure_open_options(&mut opts);
 
+    let (mut f, tmp) = {
+        let mut last_err = None;
+        let mut opened = None;
+        for _ in 0..8 {
+            let nonce: u64 = rand::random();
+            let candidate =
+                path.with_file_name(format!(".{}.tmp.{}.{:016x}", file_name, std::process::id(), nonce));
+            match opts.open(&candidate) {
+                Ok(file) => {
+                    opened = Some((file, candidate));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        match opened {
+            Some(pair) => pair,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "failed to create unique temporary secret file",
+                    )
+                }))
+            }
+        }
+    };
+
     let written = (|| -> std::io::Result<()> {
-        let mut f = opts.open(&tmp)?;
-        platform::tighten_permissions_before_write(&tmp)?;
+        platform::tighten_permissions_before_write(&f, &tmp)?;
         f.write_all(data)?;
         // The flush is the promise behind the rename that follows: when the
         // machine loses power, the published name must never point at a file
@@ -59,6 +92,7 @@ pub fn write_secret<P: AsRef<Path>>(path: P, data: &[u8]) -> std::io::Result<()>
         f.sync_all()?;
         Ok(())
     })();
+    drop(f);
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);

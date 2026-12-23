@@ -636,7 +636,11 @@ async fn test_status_includes_local_tunnel_diagnostics() {
     );
     assert!(v["unknown_inbound_data"].is_u64());
     assert!(v["dial_queued"].is_u64());
+    assert!(v["dial_queue_current"].is_u64());
+    assert!(v["dial_demand_depth"].is_u64());
     assert!(v["send_failed"].is_u64());
+    assert!(v["local_send_failed"].is_u64());
+    assert!(v["transit_send_failed"].is_u64());
 }
 
 /// `/api/status` is served from the RCU snapshot. Even with the `TunnelManager`
@@ -4664,6 +4668,7 @@ async fn test_diagnostics_export_includes_full_anonymous_state() {
         "streaming_mtu",
         "profiling_summary",
         "tunnels",
+        "dial_dispatcher",
     ] {
         assert!(
             state.contains_key(key),
@@ -5760,6 +5765,68 @@ async fn test_diagnostics_zero_snapshots_match_reopened_for_all_nine_groups() {
         );
     }
 }
+
+/// Regression: Category 3 `include_state=dial_dispatcher` and Category 2
+/// `dial_queue_current` / `dial_demand_depth` return live state while
+/// `DIAG_FLAGS == 0`, and enabling/resetting `transit` diagnostics never alters
+/// `AdaptiveDialController` scheduling decisions (behavioral neutrality).
+#[tokio::test]
+async fn test_dial_dispatcher_state_and_behavioral_neutrality() {
+    let _guard = i2p_metrics::diag::test_support::DiagScopeGuard::with_exact_mask(0);
+    let (console, ctx) = test_console_with_ctx().await;
+    let hub = crate::context::DialDemandHub::new(crate::context::DialPolicyConfig::default());
+    ctx.set_connect_hub(Arc::clone(&hub));
+    let addr = spawn_test_console(&console).await;
+
+    let peer_a = [0x41u8; 32];
+    let peer_b = [0x42u8; 32];
+    let msg = i2p_transport_ntcp2::I2npOutbound::Auto(i2p_i2np::msg::I2npMessage {
+        msg_type: i2p_i2np::msg::I2npMessageType::TunnelData,
+        payload: vec![1, 2, 3],
+    });
+    assert!(ctx.queue_i2np(peer_a, msg.clone()));
+    assert!(ctx.request_connect_class(&peer_a, crate::context::DialClass::Local));
+    assert!(ctx.queue_transit_i2np(peer_b, msg));
+    assert!(ctx.request_connect_class(&peer_b, crate::context::DialClass::Transit));
+
+    let status = get_json(addr, "/api/status").await;
+    assert_eq!(status["dial_queue_current"], 2);
+    assert_eq!(status["dial_demand_depth"], 2);
+
+    let diag = get_json(
+        addr,
+        "/api/diagnostics?groups=none&include_state=dial_dispatcher",
+    )
+    .await;
+    let st = &diag["state"]["dial_dispatcher"];
+    assert_eq!(st["target_concurrency"], 12);
+    assert_eq!(st["transit_queue_mode"], "fifo");
+    assert_eq!(st["pending_demand_local"], 1);
+    assert_eq!(st["pending_demand_transit"], 1);
+    assert_eq!(st["pending_local_messages"], 1);
+    assert_eq!(st["pending_transit_messages"], 1);
+    assert!(st["ssu2_outbound_half_open"].is_null());
+
+    // Toggle diagnostics on/reset/off: Category 3 state remains untouched and
+    // controller decisions are identical.
+    assert_eq!(
+        console
+            .handle_diagnostics_update(r#"{"enable":["transit"],"reset":true}"#)
+            .await
+            .0,
+        "200 OK"
+    );
+    let diag_on = get_json(
+        addr,
+        "/api/diagnostics?groups=transit&include_state=dial_dispatcher",
+    )
+    .await;
+    assert_eq!(diag_on["state"]["dial_dispatcher"]["pending_local_messages"], 1);
+    assert_eq!(diag_on["state"]["dial_dispatcher"]["pending_transit_messages"], 1);
+    assert!(diag_on["profiling"]["transit"]["dial_dispatcher"]["dial_budget_cancelled"].is_u64());
+    assert!(diag_on["profiling"]["transit"]["dial_dispatcher"]["dial_ok_rtt_mean_ms"].is_u64());
+}
+
 
 
 

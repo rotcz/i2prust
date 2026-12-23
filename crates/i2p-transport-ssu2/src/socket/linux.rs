@@ -56,10 +56,20 @@ pub(super) fn set_df(sock: &UdpSocket, ipv6: bool) -> bool {
 }
 
 pub(super) fn warn_if_dual_stack_df_incomplete(
-    _sock: &UdpSocket,
-    _wildcard_v6: bool,
-    _status: super::SocketDfStatus,
+    sock: &UdpSocket,
+    wildcard_v6: bool,
+    status: super::SocketDfStatus,
 ) {
+    if wildcard_v6
+        && status.v6
+        && !status.v4
+        && !socket2::SockRef::from(sock).only_v6().unwrap_or(false)
+    {
+        tracing::warn!(
+            "SSU2: Linux dual-stack AF_INET6 socket did not accept IP_MTU_DISCOVER \
+             (df.v4 = false; IPv4 uplink MTU scan is disabled)"
+        );
+    }
 }
 
 pub(super) fn tune_platform(_sock: &UdpSocket) {}
@@ -70,6 +80,9 @@ pub(super) fn raw_is_ipv6_family_unavailable(code: i32) -> bool {
     code == 93 || code == 97
 }
 
-pub(super) fn configure_bind_reuse(socket: &Socket) -> io::Result<()> {
-    socket.set_reuse_address(true)
+pub(super) fn configure_bind_reuse(_socket: &Socket) -> io::Result<()> {
+    // UDP sockets have no TIME_WAIT state; enabling SO_REUSEADDR on Linux would
+    // allow another unprivileged local process (even with a different UID) to
+    // bind the same UDP port and hijack inbound SSU2 datagrams.
+    Ok(())
 }

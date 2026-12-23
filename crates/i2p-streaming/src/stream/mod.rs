@@ -1223,6 +1223,16 @@ pub const STREAM_IDLE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 /// sequence number could pin that much memory per stream.
 pub const MAX_SAVED_PACKETS_BYTES: usize = 256 * 1024;
 
+/// The number of unread payload bytes that one stream's `receive_queue` may
+/// hold before advertising choke (`DELAY_CHOKING_3`).
+///
+/// Bounding only by packet count (`3 * max_window_size = 1 536` packets)
+/// allowed a slow reader to pin ~2.7 MiB per stream (~175 MiB per peer across
+/// `MAX_STREAMS_PER_PEER`). 1 MiB comfortably accommodates a full 512-packet
+/// congestion window (~906 KiB at 1812 B MTU) without choking high-throughput
+/// transfers while strictly capping worst-case per-stream memory.
+pub const MAX_RECEIVE_QUEUE_BYTES: usize = 1024 * 1024;
+
 /// The minimum ACK send timeout, in milliseconds.
 pub const MIN_SEND_ACK_TIMEOUT: i32 = 2;
 
@@ -2286,10 +2296,20 @@ impl Stream {
             received_seqn, self.send_stream_id
         );
 
-        // The receive queue is checked for overflow before another packet is
-        // accepted.
-        if self.receive_queue.len() > self.max_window_size as usize * 3 {
-            debug!("Streaming: ReceiveQueue is full, delete packet");
+        // The receive queue is checked for both packet-count and byte overflow
+        // before another data packet is accepted (zero-payload control packets
+        // such as CLOSE still pass so the peer can finish gracefully).
+        let byte_overflow = packet.payload_len() > 0
+            && self
+                .receive_queue_bytes
+                .saturating_add(packet.payload_len())
+                > MAX_RECEIVE_QUEUE_BYTES;
+        if self.receive_queue.len() > self.max_window_size as usize * 3 || byte_overflow {
+            debug!(
+                items = self.receive_queue.len(),
+                bytes = self.receive_queue_bytes,
+                "Streaming: ReceiveQueue is full, choking peer and dropping packet"
+            );
             self.is_choking3 = true;
             if !self.is_ack_send_scheduled {
                 self.send_quick_ack();
@@ -2859,23 +2879,28 @@ impl Stream {
             }
             // A NACK list holds some packets at or below `ackThrough` in
             // flight, so the head of the map cannot be released wholesale.
+            // Sort the NACK list once and split the head off `sent_packets` so
+            // lookups run in O(log nacks) instead of O(window * nacks) and
+            // without allocating an intermediate `acked_seqns` Vec.
             _ => {
-                let acked_seqns: Vec<u32> = self
-                    .sent_packets
-                    .range(..=ack_through)
-                    .map(|(&seqn, _)| seqn)
-                    .collect();
-                for seqn in acked_seqns {
-                    if nacks.contains(&seqn) {
+                let mut sorted_nacks = nacks;
+                sorted_nacks.sort_unstable();
+                sorted_nacks.dedup();
+                let head = match ack_through.checked_add(1) {
+                    Some(cut) => {
+                        let tail = self.sent_packets.split_off(&cut);
+                        std::mem::replace(&mut self.sent_packets, tail)
+                    }
+                    None => std::mem::take(&mut self.sent_packets),
+                };
+                for (seqn, mut sent) in head {
+                    if sorted_nacks.binary_search(&seqn).is_ok() {
                         // The packet stays in flight; a fast retransmit is a
                         // decision rather than a reflex, since it requires the NACK
                         // threshold, or a full RTO since the last transmission, and
                         // is limited to one per RTO.
                         self.nacked_packets.insert(seqn);
                         self.is_nacked = true;
-                        let Some(sent) = self.sent_packets.get_mut(&seqn) else {
-                            continue;
-                        };
                         sent.nack_count = sent.nack_count.saturating_add(1);
                         let since_send = now.saturating_sub(sent.send_time);
                         let due = sent.nack_count >= FAST_RETRANSMIT_THRESHOLD
@@ -2885,12 +2910,10 @@ impl Stream {
                         if due && rate_ok {
                             resend_now.push(seqn);
                         }
+                        self.sent_packets.insert(seqn, sent);
                         debug!(sid = self.send_stream_id, seqn, "Streaming: Packet NACK");
                         continue;
                     }
-                    let Some(sent) = self.sent_packets.remove(&seqn) else {
-                        continue;
-                    };
                     if rtt_sample.is_none() && !sent.resent && sent.send_time > 0 {
                         rtt_sample = Some(now.saturating_sub(sent.send_time) as i32);
                     }

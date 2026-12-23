@@ -16,9 +16,12 @@ ExecStart=/usr/bin/i2p-router
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=65536
+LimitCORE=0
+UMask=0077
 TimeoutStopSec=30
 
 NoNewPrivileges=true
+CapabilityBoundingSet=
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true

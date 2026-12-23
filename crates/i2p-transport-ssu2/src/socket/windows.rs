@@ -150,10 +150,20 @@ pub(super) async fn bind_udp_pair_for_bandwidth(
 }
 
 pub(super) fn warn_if_dual_stack_df_incomplete(
-    _sock: &UdpSocket,
-    _wildcard_v6: bool,
-    _status: super::SocketDfStatus,
+    sock: &UdpSocket,
+    wildcard_v6: bool,
+    status: super::SocketDfStatus,
 ) {
+    if wildcard_v6
+        && status.v6
+        && !status.v4
+        && !socket2::SockRef::from(sock).only_v6().unwrap_or(false)
+    {
+        warn!(
+            "SSU2: Windows dual-stack AF_INET6 socket did not accept IP_DONTFRAGMENT \
+             (df.v4 = false; IPv4 uplink MTU scan is disabled)"
+        );
+    }
 }
 
 pub(super) fn configure_bind_reuse(socket: &Socket) -> io::Result<()> {

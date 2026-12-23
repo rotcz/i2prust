@@ -433,8 +433,14 @@ struct NetDbStore {
     /// keeps every lookup path from re-parsing the version and address set of the
     /// whole table on each call.
     floodfills: std::collections::HashSet<[u8; 32]>,
+    /// O(log n) eviction index for non-floodfill routers ordered by `(timestamp, hash)`.
+    plain_by_ts: std::collections::BTreeSet<(u64, [u8; 32])>,
+    /// O(log n) eviction index for floodfill routers ordered by `(timestamp, hash)`.
+    floodfill_by_ts: std::collections::BTreeSet<(u64, [u8; 32])>,
     /// LeaseSets keyed by destination hash, the reference lease-set table.
     leasesets: HashMap<[u8; 32], LeaseSetEntry>,
+    /// O(log n) eviction index for LeaseSets ordered by `(expires_ms, key)`.
+    leasesets_by_exp: std::collections::BTreeSet<(u64, [u8; 32])>,
     /// The incremental sum of `entry.value.len()` across `leasesets`.
     total_leaseset_bytes: usize,
     /// The process uptime base (ms since epoch when this store was created), feeding
@@ -454,7 +460,10 @@ impl Default for NetDbStore {
             max_routers: DEFAULT_MAX_NETDB_ROUTERS,
             pubkey_search: HashMap::new(),
             floodfills: std::collections::HashSet::new(),
+            plain_by_ts: std::collections::BTreeSet::new(),
+            floodfill_by_ts: std::collections::BTreeSet::new(),
             leasesets: HashMap::new(),
+            leasesets_by_exp: std::collections::BTreeSet::new(),
             total_leaseset_bytes: 0,
             started_ms,
         }
@@ -1139,21 +1148,27 @@ impl NetDbStore {
         }
         let is_eligible_ff = floodfill::is_eligible_floodfill(ri);
         let entry = CompactRouterEntry::from_router_info(ri);
+        let new_ts = entry.timestamp;
         let new_bytes = entry.wire.len();
         if let Some(prev) = self.by_hash.insert(hash, entry) {
             self.total_wire_bytes = self.total_wire_bytes.saturating_sub(prev.wire.len());
+            self.plain_by_ts.remove(&(prev.timestamp, hash));
+            self.floodfill_by_ts.remove(&(prev.timestamp, hash));
         }
         self.total_wire_bytes = self.total_wire_bytes.saturating_add(new_bytes);
-        // Keep the floodfill index in step with the stored copy, so that both agree at once.
+        // Keep the floodfill and timestamp eviction indices in step with the stored copy.
         if is_eligible_ff {
             self.floodfills.insert(hash);
+            self.floodfill_by_ts.insert((new_ts, hash));
         } else {
             self.floodfills.remove(&hash);
+            self.plain_by_ts.insert((new_ts, hash));
         }
         outcome
     }
 
-    /// Evict the oldest plain entry while the table is at `max`.
+    /// Evict the oldest plain entry while the table is at `max` in O(log n) time
+    /// without decoding the evicted `RouterInfo`.
     ///
     /// Floodfills are the lookup hubs of the DHT: evicting one costs far more than
     /// dropping a plain router, so the oldest **non-floodfill** entry goes first. Only
@@ -1162,15 +1177,26 @@ impl NetDbStore {
         if self.by_hash.len() < max {
             return;
         }
+        // O(1) self-healing guard in case a caller mutated `by_hash` directly
+        // without going through `insert` (e.g., white-box tests).
+        if self.plain_by_ts.len() + self.floodfill_by_ts.len() != self.by_hash.len() {
+            self.plain_by_ts.clear();
+            self.floodfill_by_ts.clear();
+            for (&hash, entry) in &self.by_hash {
+                if self.floodfills.contains(&hash) {
+                    self.floodfill_by_ts.insert((entry.timestamp, hash));
+                } else {
+                    self.plain_by_ts.insert((entry.timestamp, hash));
+                }
+            }
+        }
         let evicted = self
-            .by_hash
-            .iter()
-            .filter(|(hash, _)| !self.floodfills.contains(*hash))
-            .min_by_key(|(_, ri)| ri.timestamp)
-            .or_else(|| self.by_hash.iter().min_by_key(|(_, ri)| ri.timestamp))
-            .map(|(hash, _)| *hash);
+            .plain_by_ts
+            .first()
+            .or_else(|| self.floodfill_by_ts.first())
+            .map(|&(_, hash)| hash);
         if let Some(evicted) = evicted {
-            self.remove(&evicted);
+            self.remove_entry(&evicted);
             tracing::debug!(
                 evicted = %hex::encode(evicted),
                 "NetDb: router table at capacity; evicted the oldest entry"
@@ -1178,20 +1204,22 @@ impl NetDbStore {
         }
     }
 
-    /// Evict the earliest-expiring lease set while the table is at `max`, making room for the new arrival.
+    /// Evict the earliest-expiring lease set while the table is at `max` in O(log n) time.
     fn enforce_leaseset_cap(&mut self, max: usize) {
         if self.leasesets.len() < max {
             return;
         }
-        if let Some(evicted) = self
-            .leasesets
-            .iter()
-            .min_by_key(|(_, e)| e.expires_ms)
-            .map(|(key, _)| *key)
-        {
+        if self.leasesets_by_exp.len() != self.leasesets.len() {
+            self.leasesets_by_exp.clear();
+            for (&key, entry) in &self.leasesets {
+                self.leasesets_by_exp.insert((entry.expires_ms, key));
+            }
+        }
+        if let Some((exp, evicted)) = self.leasesets_by_exp.pop_first() {
             if let Some(old) = self.leasesets.remove(&evicted) {
                 self.total_leaseset_bytes =
                     self.total_leaseset_bytes.saturating_sub(old.value.len());
+                debug_assert_eq!(old.expires_ms, exp);
             }
             tracing::debug!(
                 evicted = %hex::encode(evicted),
@@ -1216,15 +1244,23 @@ impl NetDbStore {
         self.pubkey_search.get(pk).copied()
     }
 
-    /// Remove an entry together with its link in the search index.
-    fn remove(&mut self, hash: &[u8; 32]) -> Option<RouterInfo> {
+    /// Remove an entry and all of its index links without deserializing its wire bytes.
+    fn remove_entry(&mut self, hash: &[u8; 32]) -> Option<CompactRouterEntry> {
         let entry = self.by_hash.remove(hash)?;
         self.total_wire_bytes = self.total_wire_bytes.saturating_sub(entry.wire.len());
         self.floodfills.remove(hash);
+        self.plain_by_ts.remove(&(entry.timestamp, *hash));
+        self.floodfill_by_ts.remove(&(entry.timestamp, *hash));
         if self.pubkey_search.get(&entry.encryption_pubkey) == Some(hash) {
             self.pubkey_search.remove(&entry.encryption_pubkey);
         }
-        entry.decode()
+        Some(entry)
+    }
+
+    /// Remove an entry together with its link in the search index, decoding the
+    /// removed `RouterInfo` for callers that need it.
+    fn remove(&mut self, hash: &[u8; 32]) -> Option<RouterInfo> {
+        self.remove_entry(hash).and_then(|e| e.decode())
     }
 
     /// Shrink hash-table capacities when the live count drops below half of the
@@ -1248,10 +1284,15 @@ impl NetDbStore {
             .unwrap_or_default()
             .as_millis() as u64;
         let mut kept_bytes = 0usize;
-        self.by_hash.retain(|_, entry| {
+        let plain_by_ts = &mut self.plain_by_ts;
+        let floodfill_by_ts = &mut self.floodfill_by_ts;
+        self.by_hash.retain(|hash, entry| {
             let keep = now.saturating_sub(entry.timestamp) <= max_age_ms;
             if keep {
                 kept_bytes += entry.wire.len();
+            } else {
+                plain_by_ts.remove(&(entry.timestamp, *hash));
+                floodfill_by_ts.remove(&(entry.timestamp, *hash));
             }
             keep
         });
@@ -1368,7 +1409,9 @@ impl NetDbStore {
                 ) {
                     self.total_leaseset_bytes =
                         self.total_leaseset_bytes.saturating_sub(old.value.len());
+                    self.leasesets_by_exp.remove(&(old.expires_ms, key));
                 }
+                self.leasesets_by_exp.insert((expires_ms, key));
                 self.total_leaseset_bytes = self.total_leaseset_bytes.saturating_add(new_len);
                 match previous {
                     Some((previous_expires_ms, _)) => LeaseSetStore::Replaced {
@@ -1422,6 +1465,7 @@ impl NetDbStore {
         if let Some(old) = self.leasesets.remove(key) {
             self.total_leaseset_bytes =
                 self.total_leaseset_bytes.saturating_sub(old.value.len());
+            self.leasesets_by_exp.remove(&(old.expires_ms, *key));
             true
         } else {
             false
@@ -1440,10 +1484,12 @@ impl NetDbStore {
         // exactly at the deadline.
         let keep_after = now.saturating_add(LEASE_ENDDATE_THRESHOLD_MS);
         let mut removed_bytes = 0usize;
-        self.leasesets.retain(|_, e| {
+        let leasesets_by_exp = &mut self.leasesets_by_exp;
+        self.leasesets.retain(|key, e| {
             let keep = e.expires_ms >= keep_after;
             if !keep {
                 removed_bytes = removed_bytes.saturating_add(e.value.len());
+                leasesets_by_exp.remove(&(e.expires_ms, *key));
             }
             keep
         });
@@ -1705,6 +1751,19 @@ impl NetDb {
     pub async fn remove(&self, hash: &[u8; 32]) -> Option<RouterInfo> {
         let removed = self.inner.write().await.remove(hash);
         if removed.is_some() {
+            if let Ok(mut cache) = self.hot_cache.lock() {
+                cache.invalidate(hash);
+            }
+            self.mark_dirty();
+        }
+        removed
+    }
+
+    /// Remove the entry with the given RouterHash without deserializing its
+    /// `RouterInfo`, returning `true` when an entry was removed.
+    pub async fn remove_no_decode(&self, hash: &[u8; 32]) -> bool {
+        let removed = self.inner.write().await.remove_entry(hash).is_some();
+        if removed {
             if let Ok(mut cache) = self.hot_cache.lock() {
                 cache.invalidate(hash);
             }
@@ -2355,10 +2414,40 @@ impl NetDb {
             return Vec::new();
         }
         let store = self.inner.read().await;
-        // Bounded selection: the oldest `limit` entries are kept in a max-heap
-        // while the table is scanned once, so the pass is O(n log limit) and
-        // allocates only the heap instead of collecting and sorting every entry (48
-        // k on the live table) every five seconds under the read lock.
+        if store.plain_by_ts.len() + store.floodfill_by_ts.len() == store.by_hash.len() {
+            // Fast O(limit) two-way merge over the already-sorted timestamp
+            // indices (`plain_by_ts` and `floodfill_by_ts`) instead of scanning
+            // the entire 48 k table every five seconds under the read lock.
+            let mut plain = store.plain_by_ts.iter().peekable();
+            let mut ff = store.floodfill_by_ts.iter().peekable();
+            let mut out = Vec::with_capacity(limit.min(store.by_hash.len()));
+            while out.len() < limit {
+                let next_plain = plain.peek().copied().filter(|&&(ts, _)| ts < cutoff_ms);
+                let next_ff = ff.peek().copied().filter(|&&(ts, _)| ts < cutoff_ms);
+                match (next_plain, next_ff) {
+                    (Some(p), Some(f)) => {
+                        if p <= f {
+                            plain.next();
+                            out.push((p.1, p.0));
+                        } else {
+                            ff.next();
+                            out.push((f.1, f.0));
+                        }
+                    }
+                    (Some(p), None) => {
+                        plain.next();
+                        out.push((p.1, p.0));
+                    }
+                    (None, Some(f)) => {
+                        ff.next();
+                        out.push((f.1, f.0));
+                    }
+                    (None, None) => break,
+                }
+            }
+            return out;
+        }
+        // Fallback when indices are out of sync: bounded O(n log limit) scan.
         let mut oldest: std::collections::BinaryHeap<(u64, [u8; 32])> =
             std::collections::BinaryHeap::with_capacity(limit + 1);
         for (hash, ri) in store.by_hash.iter() {
@@ -2456,6 +2545,32 @@ impl NetDb {
         };
         keys.sort_unstable();
         keys
+    }
+
+    /// Returns the `count` closest non-floodfill RouterHashes to `target_key`
+    /// under a single read lock without allocating an intermediate `Vec` of all
+    /// stored keys (eliminating 0.8–3.2 MiB per exploratory lookup at 25k–100k NetDB).
+    pub async fn closest_non_floodfill(
+        &self,
+        target_key: &[u8; 32],
+        count: usize,
+        own_hash: &[u8; 32],
+        excluded: &std::collections::HashSet<[u8; 32]>,
+    ) -> Vec<[u8; 32]> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let store = self.inner.read().await;
+        let has_excluded = !excluded.is_empty();
+        floodfill::find_closest_iter(
+            target_key,
+            store.by_hash.keys().copied().filter(|k| {
+                !store.floodfills.contains(k)
+                    && k != own_hash
+                    && (!has_excluded || !excluded.contains(k))
+            }),
+            count,
+        )
     }
 
     /// Unsorted non-floodfill RouterHashes for an exploratory lookup, in one
@@ -2597,6 +2712,28 @@ impl NetDb {
             .collect()
     }
 
+    /// Returns the `count` closest floodfill RouterHashes (by daily routing key)
+    /// without decoding any `RouterInfo` or cloning the entire floodfill set.
+    pub async fn closest_floodfill_hashes(&self, target: &[u8; 32], count: usize) -> Vec<[u8; 32]> {
+        let dest_key = floodfill::daily_routing_key(target);
+        self.closest_floodfill_hashes_for_key(&dest_key, count)
+            .await
+    }
+
+    /// Returns the `count` closest floodfill RouterHashes to a precomputed routing
+    /// key under one read lock without copying the floodfill index or decoding RIs.
+    pub async fn closest_floodfill_hashes_for_key(
+        &self,
+        dest_key: &[u8; 32],
+        count: usize,
+    ) -> Vec<[u8; 32]> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let store = self.inner.read().await;
+        floodfill::find_closest_iter(dest_key, store.floodfills.iter().copied(), count)
+    }
+
     /// The `count` floodfill routers closest (XOR distance over the daily routing key
     /// of `target`) to `target`.
     ///
@@ -2619,9 +2756,8 @@ impl NetDb {
         dest_key: &[u8; 32],
         count: usize,
     ) -> Vec<RouterInfo> {
-        // Rank the hash index, whose keys are 32 bytes, and fetch just the winners.
-        let hashes = self.floodfill_hashes().await;
-        let picks = floodfill::find_closest(dest_key, &hashes, count);
+        // Rank the hash index directly under one read lock and fetch only the winners.
+        let picks = self.closest_floodfill_hashes_for_key(dest_key, count).await;
         self.get_many(&picks).await
     }
 }

@@ -3197,12 +3197,66 @@ fn rotation_due_count(
     (nearing, pending)
 }
 
+/// Dual-indexed tunnel pool registry kept under one `RwLock` so lookups by
+/// string name and by [`PoolId`] are both `O(1)` and always consistent.
+#[derive(Default)]
+struct PoolRegistry {
+    by_name: HashMap<String, TunnelPool>,
+    by_pool_id: HashMap<PoolId, TunnelPool>,
+}
+
+impl PoolRegistry {
+    fn insert(&mut self, id: String, pool: TunnelPool) {
+        if let Some(prev) = self.by_name.insert(id, pool.clone()) {
+            self.by_pool_id.remove(&prev.pool_id());
+        }
+        self.by_pool_id.insert(pool.pool_id(), pool);
+    }
+
+    fn remove(&mut self, id: &str) -> Option<TunnelPool> {
+        let removed = self.by_name.remove(id)?;
+        self.by_pool_id.remove(&removed.pool_id());
+        Some(removed)
+    }
+
+    fn get(&self, id: &str) -> Option<&TunnelPool> {
+        self.by_name.get(id)
+    }
+
+    fn get_by_pool_id(&self, pool_id: &PoolId) -> Option<&TunnelPool> {
+        self.by_pool_id.get(pool_id)
+    }
+
+    fn retain<F: FnMut(&String, &mut TunnelPool) -> bool>(&mut self, mut f: F) {
+        let by_pool_id = &mut self.by_pool_id;
+        self.by_name.retain(|id, pool| {
+            let keep = f(id, pool);
+            if !keep {
+                by_pool_id.remove(&pool.pool_id());
+            }
+            keep
+        });
+    }
+
+    fn values(&self) -> std::collections::hash_map::Values<'_, String, TunnelPool> {
+        self.by_name.values()
+    }
+
+    fn keys(&self) -> std::collections::hash_map::Keys<'_, String, TunnelPool> {
+        self.by_name.keys()
+    }
+
+    fn len(&self) -> usize {
+        self.by_name.len()
+    }
+}
+
 /// The manager that owns every tunnel pool in the router and keeps their
 /// population in step with what the network can build.
 #[derive(Clone)]
 pub struct TunnelPoolManager {
-    /// Every registered tunnel pool, keyed by its pool identifier.
-    pools: Arc<RwLock<HashMap<String, TunnelPool>>>,
+    /// Every registered tunnel pool, indexed by string identifier and [`PoolId`].
+    pools: Arc<RwLock<PoolRegistry>>,
     /// The round-robin position among deficient client pools, carried from one
     /// [`TunnelPoolManager::ensure_all_pools`] pass to the next.
     service_rotation: Arc<std::sync::atomic::AtomicUsize>,
@@ -3225,7 +3279,7 @@ impl TunnelPoolManager {
     /// notification that a waking client pool rings.
     pub fn with_deficit_notify(deficit_notify: Arc<Notify>) -> Self {
         Self {
-            pools: Arc::new(RwLock::new(HashMap::new())),
+            pools: Arc::new(RwLock::new(PoolRegistry::default())),
             service_rotation: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             deficit_notify,
         }
@@ -3465,12 +3519,7 @@ impl TunnelPoolManager {
     /// Returns the pool that serves a hosted destination, identified by its
     /// hash.
     pub async fn pool_of(&self, pool_id: &PoolId) -> Option<TunnelPool> {
-        self.pools
-            .read()
-            .await
-            .values()
-            .find(|p| p.pool_id() == *pool_id)
-            .cloned()
+        self.pools.read().await.get_by_pool_id(pool_id).cloned()
     }
 
     /// Records client traffic for the pool serving a hosted destination and wakes

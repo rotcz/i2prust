@@ -177,3 +177,164 @@ async fn manager_upsert_toggle_and_delete_lifecycle() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn http_server_sanitizes_pipelined_keepalive_and_chunked_requests_and_blocks_smuggling() {
+    let real_hash = [0xCDu8; 32];
+    let expected_b32 = b32_address(&real_hash);
+    let expected_b64 = i2p_core::i2p_base64::encode(real_hash);
+
+    // 1. Pipelined second request + POST with Content-Length + chunked POST with
+    //    spoofed `X-I2P-*` headers and trailers arriving back-to-back on one stream.
+    let wire = concat!(
+        "GET /first HTTP/1.1\r\n",
+        "Host: evil.i2p\r\n",
+        "X-I2P-DestB32: victim1.b32.i2p\r\n",
+        "Connection: keep-alive, Upgrade\r\n",
+        "Upgrade: websocket\r\n",
+        "\r\n",
+        "POST /admin HTTP/1.1\r\n",
+        "Host: evil.i2p\r\n",
+        "X-I2P-DestB32: victim2.b32.i2p\r\n",
+        "X-I2P-DestHash: SPOOFEDHASH==\r\n",
+        "Content-Length: 5\r\n",
+        "\r\n",
+        "hello",
+        "POST /chunked HTTP/1.1\r\n",
+        "Host: evil.i2p\r\n",
+        "Transfer-Encoding: chunked\r\n",
+        "X-I2P-Custom: evil\r\n",
+        "\r\n",
+        "4\r\nbody\r\n0\r\nX-I2P-DestB32: trailer-spoof.b32.i2p\r\nX-Ok: 1\r\n\r\n"
+    );
+
+    let source = HttpSource::AsyncReader(Box::new(std::io::Cursor::new(wire.as_bytes().to_vec())));
+    let mut backend_rx = Vec::new();
+    forward_http_server_requests(
+        source,
+        &mut backend_rx,
+        Some("backend.local"),
+        true,
+        Some(real_hash),
+    )
+    .await
+    .expect("valid pipelined/chunked HTTP stream succeeds");
+
+    let forwarded = String::from_utf8(backend_rx).expect("utf-8 forwarded stream");
+    assert!(
+        !forwarded.contains("victim1")
+            && !forwarded.contains("victim2")
+            && !forwarded.contains("SPOOFEDHASH")
+            && !forwarded.contains("trailer-spoof")
+            && !forwarded.contains("X-I2P-Custom")
+            && !forwarded.contains("Upgrade: websocket"),
+        "all spoofed X-I2P-* and Upgrade headers must be stripped: {forwarded}"
+    );
+    assert_eq!(
+        forwarded.matches(&format!("X-I2P-DestB32: {expected_b32}\r\n")).count(),
+        3,
+        "every pipelined/keep-alive request must receive real X-I2P-DestB32: {forwarded}"
+    );
+    assert_eq!(
+        forwarded.matches(&format!("X-I2P-DestHash: {expected_b64}\r\n")).count(),
+        3,
+        "every pipelined/keep-alive request must receive real X-I2P-DestHash: {forwarded}"
+    );
+    assert_eq!(
+        forwarded.matches("Host: backend.local\r\n").count(),
+        3,
+        "Host override must apply to every request: {forwarded}"
+    );
+    assert!(forwarded.contains("helloPOST /chunked") || forwarded.contains("hello"));
+    assert!(forwarded.contains("X-Ok: 1\r\n"));
+
+    // 2. Conflicting Content-Length + Transfer-Encoding must be rejected with zero bytes forwarded.
+    let smuggle_cl_te = concat!(
+        "POST / HTTP/1.1\r\n",
+        "Host: x\r\n",
+        "Content-Length: 4\r\n",
+        "Transfer-Encoding: chunked\r\n",
+        "\r\n",
+        "0\r\n\r\n"
+    );
+    let mut out_smuggle = Vec::new();
+    let err = forward_http_server_requests(
+        HttpSource::AsyncReader(Box::new(std::io::Cursor::new(
+            smuggle_cl_te.as_bytes().to_vec(),
+        ))),
+        &mut out_smuggle,
+        Some("backend.local"),
+        true,
+        Some(real_hash),
+    )
+    .await;
+    assert!(err.is_err(), "conflicting CL+TE must be rejected");
+    assert!(
+        out_smuggle.is_empty(),
+        "rejected request must forward zero bytes"
+    );
+
+    // 3. Oversized request head (> HTTP_SERVER_MAX_HEAD) must be rejected, never forwarded raw.
+    let mut oversized = b"GET / HTTP/1.1\r\nHost: x\r\nX-Pad: ".to_vec();
+    oversized.extend(std::iter::repeat_n(b'A', HTTP_SERVER_MAX_HEAD + 128));
+    oversized.extend_from_slice(b"\r\nX-I2P-DestB32: victim.b32.i2p\r\n\r\n");
+    let mut out_big = Vec::new();
+    let err_big = forward_http_server_requests(
+        HttpSource::AsyncReader(Box::new(std::io::Cursor::new(oversized))),
+        &mut out_big,
+        Some("backend.local"),
+        true,
+        Some(real_hash),
+    )
+    .await;
+    assert!(err_big.is_err(), "oversized head must be rejected");
+    assert!(
+        out_big.is_empty(),
+        "oversized head must forward zero bytes"
+    );
+
+    // 4. Control characters in chunk size extensions or trailer values must be rejected.
+    let bad_chunk_ext = concat!(
+        "POST /c HTTP/1.1\r\n",
+        "Host: x\r\n",
+        "Transfer-Encoding: chunked\r\n",
+        "\r\n",
+        "1;ext=\x07bad\r\n",
+        "a\r\n",
+        "0\r\n\r\n"
+    );
+    let mut out_ctl = Vec::new();
+    let err_ctl = forward_http_server_requests(
+        HttpSource::AsyncReader(Box::new(std::io::Cursor::new(
+            bad_chunk_ext.as_bytes().to_vec(),
+        ))),
+        &mut out_ctl,
+        Some("backend.local"),
+        true,
+        Some(real_hash),
+    )
+    .await;
+    assert!(err_ctl.is_err(), "control char in chunk extension must be rejected");
+
+    let bad_trailer = concat!(
+        "POST /c HTTP/1.1\r\n",
+        "Host: x\r\n",
+        "Transfer-Encoding: chunked\r\n",
+        "\r\n",
+        "0\r\n",
+        "X-Note: hi\x00there\r\n",
+        "\r\n"
+    );
+    let mut out_tctl = Vec::new();
+    let err_tctl = forward_http_server_requests(
+        HttpSource::AsyncReader(Box::new(std::io::Cursor::new(
+            bad_trailer.as_bytes().to_vec(),
+        ))),
+        &mut out_tctl,
+        Some("backend.local"),
+        true,
+        Some(real_hash),
+    )
+    .await;
+    assert!(err_tctl.is_err(), "control char in chunk trailer must be rejected");
+}

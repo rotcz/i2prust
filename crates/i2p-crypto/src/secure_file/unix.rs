@@ -6,7 +6,7 @@ pub(super) fn configure_open_options(opts: &mut std::fs::OpenOptions) {
     opts.mode(0o600);
 }
 
-pub(super) fn tighten_permissions_before_write(_path: &Path) -> io::Result<()> {
+pub(super) fn tighten_permissions_before_write(_file: &std::fs::File, _path: &Path) -> io::Result<()> {
     Ok(())
 }
 

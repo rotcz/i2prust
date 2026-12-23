@@ -14,6 +14,7 @@ Public documentation for `i2p-rust`, plus the root repository documents
 | [`SPECS.md`](SPECS.md) | Normative external I2P specifications and proposals implemented in this workspace. |
 | [`DEAD_CODE.md`](DEAD_CODE.md) | Dead-code policy and tracked exceptions. |
 | [`ON_DEMAND_METRICS.md`](ON_DEMAND_METRICS.md) | On-demand diagnostics subsystem, profiling groups, pull state, and HTTP API reference. |
+| [`DIAL_QUEUE_PLAN_2026-12-20.md`](DIAL_QUEUE_PLAN_2026-12-20.md) | Proposed dial queue changes, regression tests, and FreeBSD comparison plan (in Russian). |
 | [`UPSTREAM_NTCP2_PQ_MSG1_TRUNCATION.md`](UPSTREAM_NTCP2_PQ_MSG1_TRUNCATION.md) | Upstream NTCP2 PQ-hybrid interoperability note. |
 | [`../tools/README.md`](../tools/README.md) | Developer helper scripts and SSU2 test-vector generators. |
 

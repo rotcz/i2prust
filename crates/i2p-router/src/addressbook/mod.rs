@@ -559,6 +559,58 @@ impl AddressBook {
         out
     }
 
+    /// Returns `(total_in_book, total_matching_filter, page_entries)` for the
+    /// console without base64-encoding destinations outside the requested page
+    /// when no value match is required.
+    pub fn entries_page(
+        &self,
+        filter: &str,
+        offset: usize,
+        limit: usize,
+    ) -> (usize, usize, Vec<(String, String)>) {
+        let Ok(map) = self.map.lock() else {
+            return (0, 0, Vec::new());
+        };
+        let count = map.len();
+        let filter_lower = filter.to_ascii_lowercase();
+        if filter_lower.is_empty() {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let page = keys
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .filter_map(|k| map.get(k).map(|e| (k.clone(), e.value.to_line_value())))
+                .collect();
+            return (count, count, page);
+        }
+        // Defer value base64-encoding until either the name fails to match or
+        // the entry falls within the requested page.
+        let mut matched: Vec<(&String, Option<String>)> = Vec::new();
+        for (k, entry) in map.iter() {
+            if k.to_ascii_lowercase().contains(&filter_lower) {
+                matched.push((k, None));
+            } else {
+                let val = entry.value.to_line_value();
+                if val.to_ascii_lowercase().contains(&filter_lower) {
+                    matched.push((k, Some(val)));
+                }
+            }
+        }
+        matched.sort_by(|a, b| a.0.cmp(b.0));
+        let total_count = matched.len();
+        let page = matched
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .filter_map(|(k, rendered)| {
+                let val = rendered.or_else(|| map.get(k).map(|e| e.value.to_line_value()))?;
+                Some((k.clone(), val))
+            })
+            .collect();
+        (count, total_count, page)
+    }
+
     /// The subscription URLs from the configuration value and from
     /// `subscriptions.txt`, each paired with the Unix time of its last
     /// successful fetch (zero when it has never succeeded), for the console.

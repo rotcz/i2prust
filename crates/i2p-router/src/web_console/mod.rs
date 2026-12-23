@@ -1417,6 +1417,9 @@ impl WebConsole {
         };
         let shutdown_requested = ctx.is_shutdown_requested();
         let shutdown_started_ms = ctx.shutdown_started_ms();
+        let dial_queue_current = ctx.dial_queue_current();
+        let dial_demand_depth = ctx.dial_demand_depth();
+        let session_pool_congestion_pct = ctx.session_pool_congestion_pct();
         let public_key = base64::engine::general_purpose::STANDARD.encode(ctx.public_key());
         // The transit-tunnel limit for the live Tunnels block, expressed as a
         // congestion percentage.
@@ -1527,6 +1530,7 @@ impl WebConsole {
             unknown_inbound_data,
             dial_queued,
             send_failed,
+            local_send_failed,
             transit_reserved_bw_kbps,
             transit_gw_rate_limited,
         ) = match tunnel_snap.as_ref() {
@@ -1538,11 +1542,13 @@ impl WebConsole {
                 s.unknown_inbound_data,
                 s.dial_queued,
                 s.send_failed,
+                s.local_send_failed,
                 s.transit_reserved_bw_kbps,
                 s.transit_gw_rate_limited,
             ),
-            None => (0, 0, 0, 0, 0, 0, 0, 0, 0),
+            None => (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
         };
+        let transit_send_failed = send_failed.saturating_sub(local_send_failed);
         #[cfg(feature = "spec-tunnels")]
         let inbound_tunnels = match tunnel_snap.as_ref() {
             Some(s) => {
@@ -1653,7 +1659,8 @@ impl WebConsole {
             max_transit_tunnels,
             forward_queued_items,
             crate::tunnel::FORWARD_QUEUE_MAX_TOTAL,
-        );
+        )
+        .max(u32::from(session_pool_congestion_pct));
 
         // The *decision* is reported rather than the raw timer: a healthy table is
         // never reseeded at start-up (`ReseedManager::reseed_due`), and a status field
@@ -1802,7 +1809,11 @@ impl WebConsole {
             "outbound_tunnels": outbound_tunnels,
             "unknown_inbound_data": unknown_inbound_data,
             "dial_queued": dial_queued,
+            "dial_queue_current": dial_queue_current,
+            "dial_demand_depth": dial_demand_depth,
             "send_failed": send_failed,
+            "local_send_failed": local_send_failed,
+            "transit_send_failed": transit_send_failed,
             "reseed_needed": reseed_needed,
             "shutdown_requested": shutdown_requested,
             "graceful_shutdown": graceful_shutdown_json,
@@ -2339,15 +2350,20 @@ impl WebConsole {
     /// thousands of profiles never ships them all to the browser.
     async fn get_peers_json(&self, query: &str) -> String {
        let params = PeersQuery::parse(query);
-       let ctx_guard = self.ctx.lock().await;
-       let Some(ctx) = ctx_guard.as_ref() else {
-           return serde_json::json!({"error": "Router context not initialized"}).to_string();
+       let ctx = {
+           let ctx_guard = self.ctx.lock().await;
+           match ctx_guard.as_ref() {
+               Some(c) => c.clone(),
+               None => {
+                   return serde_json::json!({"error": "Router context not initialized"})
+                       .to_string();
+               }
+           }
        };
+       // `self.ctx` is released before collecting rows so `/api/peers` never blocks
+       // `/api/status` or SSE updates on the console mutex.
        let rows = ctx.peer_rows().await;
-       let profile_summary = self.cached_profile_stats(ctx).await;
-       // No further access to the context: the SSU2 handle below takes its own
-       // locks, and the console never nests one lock inside another.
-       drop(ctx_guard);
+       let profile_summary = self.cached_profile_stats(&ctx).await;
        let count = rows.len();
        let mut matched: Vec<crate::profiles::PeerRow> = rows
            .into_iter()
@@ -2361,26 +2377,33 @@ impl WebConsole {
                params.search.is_empty() || row.short_hash.starts_with(&params.search)
            })
            .collect();
-       match params.sort {
-           PeerSort::Rtt => matched.sort_by(|a, b| {
-               b.connected
-                   .cmp(&a.connected)
-                   .then_with(|| rtt_sort_key(a).total_cmp(&rtt_sort_key(b)))
-                   .then_with(|| a.short_hash.cmp(&b.short_hash))
-           }),
-           PeerSort::Activity => matched.sort_by(|a, b| {
-               b.connected
-                   .cmp(&a.connected)
-                   .then_with(|| activity_secs(b).cmp(&activity_secs(a)))
-                   .then_with(|| a.short_hash.cmp(&b.short_hash))
-           }),
-       }
        let total_count = matched.len();
-       let page: Vec<crate::profiles::PeerRow> = matched
-           .into_iter()
-           .skip(params.offset)
-           .take(params.limit)
-           .collect();
+       let cmp_rows = |a: &crate::profiles::PeerRow, b: &crate::profiles::PeerRow| match params.sort
+       {
+           PeerSort::Rtt => b
+               .connected
+               .cmp(&a.connected)
+               .then_with(|| rtt_sort_key(a).total_cmp(&rtt_sort_key(b)))
+               .then_with(|| a.short_hash.cmp(&b.short_hash)),
+           PeerSort::Activity => b
+               .connected
+               .cmp(&a.connected)
+               .then_with(|| activity_secs(b).cmp(&activity_secs(a)))
+               .then_with(|| a.short_hash.cmp(&b.short_hash)),
+       };
+       let page_end = params.offset.saturating_add(params.limit).min(total_count);
+       let page: Vec<crate::profiles::PeerRow> = if params.offset >= page_end {
+           Vec::new()
+       } else {
+           // Partial select + sort only the prefix needed for `offset..page_end`
+           // instead of sorting all 10k-45k rows on every `limit=50` poll.
+           if page_end < total_count {
+               matched.select_nth_unstable_by(page_end, cmp_rows);
+               matched.truncate(page_end);
+           }
+           matched.sort_by(cmp_rows);
+           matched.into_iter().skip(params.offset).collect()
+       };
        // Only the connected SSU2 peers present on this page are looked up, and only
        // for their current sessions.
        let ssu2_keys: Vec<[u8; 32]> = page
@@ -2790,7 +2813,11 @@ impl WebConsole {
             "reseed_needed",
             "unknown_inbound_data",
             "dial_queued",
+            "dial_queue_current",
+            "dial_demand_depth",
             "send_failed",
+            "local_send_failed",
+            "transit_send_failed",
             "snapshot_ms",
         ];
         let mut router = serde_json::Map::new();
@@ -3144,6 +3171,7 @@ impl WebConsole {
     ///    If cancelled here, dropping `_pause` restores the exact prior state.
     /// 2. Synchronously (zero `.await`) commits `frozen`, `*_closed_delta`, and
     ///    `disable_mask(mask)`.
+    ///
     /// Must be called with `self.diag_control_lock` held.
     async fn freeze_and_disable_groups_locked(&self, mask: u64) {
         use i2p_metrics::DiagGroup;
@@ -3873,6 +3901,15 @@ impl WebConsole {
             out.insert("tunnels".to_string(), v);
         }
 
+        if (state_mask & DIAG_STATE_DIAL_DISPATCHER) != 0 {
+            let ctx = self.ctx.lock().await;
+            let v = match ctx.as_ref() {
+                Some(c) => dial_dispatcher_state_json(c.dial_dispatcher_state()),
+                None => serde_json::Value::Null,
+            };
+            out.insert("dial_dispatcher".to_string(), v);
+        }
+
         out
     }
 
@@ -3956,25 +3993,8 @@ impl WebConsole {
                 let tm = self.tunnel_mgr.lock().await;
                 #[cfg(feature = "spec-tunnels")]
                 {
-                    tm.as_ref().map(|t| {
-                        let d = t.forward_queue_diagnostics();
-                        serde_json::json!({
-                            "expired_at_enqueue": d.expired_at_enqueue,
-                            "expired_i2np_in_queue": d.expired_i2np_in_queue,
-                            "expired_local_hold": d.expired_local_hold,
-                            "expired_stage_pop": d.expired_stage_pop,
-                            "expired_stage_drain": d.expired_stage_drain,
-                            "expired_role_participant": d.expired_role_participant,
-                            "expired_role_gateway": d.expired_role_gateway,
-                            "expired_role_endpoint": d.expired_role_endpoint,
-                            "expired_role_build_relay": d.expired_role_build_relay,
-                            "refused_send_no_session_transit": d.refused_send_no_session_transit,
-                            "refused_send_obep_netdb_miss": d.refused_send_obep_netdb_miss,
-                            "refused_send_dial_queue_full": d.refused_send_dial_queue_full,
-                            "refused_send_transport_err": d.refused_send_transport_err,
-                            "refused_send_timeout": d.refused_send_timeout,
-                        })
-                    })
+                    tm.as_ref()
+                        .map(|t| forward_diag_snapshot_json(t.forward_queue_diagnostics()))
                 }
                 #[cfg(not(feature = "spec-tunnels"))]
                 {
@@ -3985,47 +4005,9 @@ impl WebConsole {
             let (dial_json, dispatcher_json) = {
                 let ctx = self.ctx.lock().await;
                 if let Some(c) = ctx.as_ref() {
-                    let tp = c.transit_pending_stats();
-                    let dd = c.dial_dispatcher_stats();
                     (
-                        serde_json::json!({
-                            "pending_peers": tp.pending_peers,
-                            "pending_messages": tp.pending_messages,
-                            "queued": tp.queued,
-                            "refused_expired": tp.refused_expired,
-                            "refused_per_peer_cap": tp.refused_per_peer_cap,
-                            "evicted_peers": tp.evicted_peers,
-                            "evicted_messages": tp.evicted_messages,
-                            "expired_on_prune": tp.expired_on_prune,
-                            "expired_on_sweep": tp.expired_on_sweep,
-                            "late_session_flushed": tp.late_session_flushed,
-                            "flushed_sent": tp.flushed_sent,
-                            "flushed_expired_before_limiter": tp.flushed_expired_before_limiter,
-                            "flushed_expired_in_limiter": tp.flushed_expired_in_limiter,
-                            "flushed_requeued": tp.flushed_requeued,
-                            "flushed_requeue_dropped": tp.flushed_requeue_dropped,
-                            "flushed_closed_dropped": tp.flushed_closed_dropped,
-                        }),
-                        serde_json::json!({
-                            "active_dials": dd.active_dials,
-                            "demand_enqueued": dd.demand_enqueued,
-                            "demand_deduped": dd.demand_deduped,
-                            "demand_dropped_backlog": dd.demand_dropped_backlog,
-                            "skipped_has_session": dd.skipped_has_session,
-                            "skipped_in_flight": dd.skipped_in_flight,
-                            "skipped_unreachable": dd.skipped_unreachable,
-                            "deferred_no_slot": dd.deferred_no_slot,
-                            "dial_started": dd.dial_started,
-                            "dial_succeeded": dd.dial_succeeded,
-                            "dial_failed": dd.dial_failed,
-                            "dial_timeout": dd.dial_timeout,
-                            "demand_wait_count": dd.demand_wait_count,
-                            "demand_wait_mean_ms": dd.demand_wait_mean_ms,
-                            "demand_wait_max_ms": dd.demand_wait_max_ms,
-                            "dial_connect_count": dd.dial_connect_count,
-                            "dial_connect_mean_ms": dd.dial_connect_mean_ms,
-                            "dial_connect_max_ms": dd.dial_connect_max_ms,
-                        }),
+                        transit_pending_snapshot_json(c.transit_pending_stats()),
+                        dial_dispatcher_snapshot_json(c.dial_dispatcher_stats()),
                     )
                 } else {
                     (serde_json::Value::Null, serde_json::Value::Null)
@@ -4405,32 +4387,18 @@ impl WebConsole {
     /// This response is made of Base64 strings and `serde_json::Value` rows.
     async fn get_transit_json(&self) -> String {
         const DISPLAY_LIMIT: usize = 200;
-        let snapshot = {
+        let top_snap = {
             let tunnel_mgr = self.tunnel_mgr.lock().await;
             match tunnel_mgr.as_ref() {
-                Some(t) => t.transit_snapshot().await,
+                Some(t) => t.transit_snapshot_top(DISPLAY_LIMIT).await,
                 None => return serde_json::json!({"error": "tunnels not initialized"}).to_string(),
             }
         };
         let now = i2p_i2np::msg::now_ms();
-        let mut inactive = 0usize;
-        let mut total_reserved_bw_kbps = 0u64;
-        let mut active: Vec<crate::tunnel::TransitTunnelInfo> = Vec::new();
-        for info in snapshot {
-            total_reserved_bw_kbps =
-                total_reserved_bw_kbps.saturating_add(info.reserved_bw_kbps as u64);
-            if info.messages == 0 {
-                inactive += 1;
-                continue;
-            }
-            active.push(info);
-        }
-        let total = active.len();
-        if active.len() > DISPLAY_LIMIT {
-            active.select_nth_unstable_by(DISPLAY_LIMIT, |a, b| b.messages.cmp(&a.messages));
-            active.truncate(DISPLAY_LIMIT);
-        }
-        active.sort_by_key(|info| std::cmp::Reverse(info.messages));
+        let inactive = top_snap.inactive;
+        let total_reserved_bw_kbps = top_snap.total_reserved_bw_kbps;
+        let total = top_snap.total_active;
+        let active = top_snap.active_top;
         let rows: Vec<serde_json::Value> = active
             .into_iter()
             .map(|info| {
@@ -4509,30 +4477,15 @@ impl WebConsole {
     /// matching `filter`, even when that is larger than the returned page.
     async fn get_addressbook_json(&self, query: &str) -> String {
         let params = AddressbookQuery::parse(query);
-        let book_guard = self.address_book.lock().await;
-        let Some(book) = book_guard.as_ref() else {
-            return serde_json::json!({"error": "address book not initialized"}).to_string();
+        // Clone the cheap `AddressBook` handle and drop the lock before
+        // acquiring `self.ctx` or doing synchronous disk reads.
+        let book = {
+            let book_guard = self.address_book.lock().await;
+            let Some(book) = book_guard.as_ref() else {
+                return serde_json::json!({"error": "address book not initialized"}).to_string();
+            };
+            book.clone()
         };
-        let all = book.entries();
-        let count = all.len();
-        let filter = params.filter.to_ascii_lowercase();
-        let matched: Vec<(String, String)> = if filter.is_empty() {
-            all
-        } else {
-            all.into_iter()
-                .filter(|(name, value)| {
-                    name.to_ascii_lowercase().contains(&filter)
-                        || value.to_ascii_lowercase().contains(&filter)
-                })
-                .collect()
-        };
-        let total_count = matched.len();
-        let names: Vec<serde_json::Value> = matched
-            .into_iter()
-            .skip(params.offset)
-            .take(params.limit)
-            .map(|(name, value)| serde_json::json!({"name": name, "value": value}))
-            .collect();
         let cfg_subs = self
             .ctx
             .lock()
@@ -4540,8 +4493,21 @@ impl WebConsole {
             .as_ref()
             .map(|c| c.config().addressbook_subscriptions.clone())
             .unwrap_or_default();
-        let subscriptions: Vec<serde_json::Value> = book
-            .subscription_status(&cfg_subs)
+        let filter_for_task = params.filter.clone();
+        let offset = params.offset;
+        let limit = params.limit;
+        let (count, total_count, page, sub_rows) = tokio::task::spawn_blocking(move || {
+            let (count, total_count, page) = book.entries_page(&filter_for_task, offset, limit);
+            let sub_rows = book.subscription_status(&cfg_subs);
+            (count, total_count, page, sub_rows)
+        })
+        .await
+        .unwrap_or_default();
+        let names: Vec<serde_json::Value> = page
+            .into_iter()
+            .map(|(name, value)| serde_json::json!({"name": name, "value": value}))
+            .collect();
+        let subscriptions: Vec<serde_json::Value> = sub_rows
             .into_iter()
             .map(|(url, fetched_secs)| {
                 serde_json::json!({"url": url, "fetched_secs": fetched_secs})
@@ -5904,7 +5870,7 @@ fn field_semantics(field: &str) -> serde_json::Value {
         }
         "session_max" => serde_json::json!({
             "unit": "sessions",
-            "zero_means": "reaper disabled",
+            "zero_means": "no fixed cap (natural 120s idle trim + automatic FD/RAM guard)",
             "empty_means": "default",
         }),
         "session_dial_cap" => serde_json::json!({
@@ -6394,6 +6360,35 @@ where
     .await
 }
 
+/// Cached strong `ETag` for an embedded static console asset. In release builds
+/// `ConsoleAssets` is compiled into the binary and immutable, so each asset's
+/// SHA-256 is computed at most once per process; debug builds re-read from disk
+/// and recompute on each request.
+fn static_asset_etag(name: &str, bytes: &[u8]) -> String {
+    #[cfg(not(debug_assertions))]
+    {
+        use std::collections::HashMap;
+        use std::sync::{Mutex as StdMutex, OnceLock};
+        static CACHE: OnceLock<StdMutex<HashMap<String, String>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+        if let Ok(g) = cache.lock() {
+            if let Some(etag) = g.get(name) {
+                return etag.clone();
+            }
+        }
+        let etag = asset_etag(bytes);
+        if let Ok(mut g) = cache.lock() {
+            g.insert(name.to_string(), etag.clone());
+        }
+        etag
+    }
+    #[cfg(debug_assertions)]
+    {
+        let _ = name;
+        asset_etag(bytes)
+    }
+}
+
 /// Serves one console asset from the bundle compiled out of `web/`.
 async fn serve_static_asset<S>(
     stream: &mut S,
@@ -6416,7 +6411,7 @@ where
         )
         .await;
     };
-    let etag = asset_etag(&asset.data);
+    let etag = static_asset_etag(name, &asset.data);
     if header_value(request, "if-none-match").is_some_and(|value| etag_matches(value, &etag)) {
         return write_http_response_with_headers_tls(
             stream,
@@ -6636,72 +6631,16 @@ fn build_zero_profiling_map_sync(
 
     if (groups_mask & DiagGroup::Transit.bit()) != 0 {
         #[cfg(feature = "spec-tunnels")]
-        let diag_json = transit_tm.map(|t| {
-            let d = t.forward_queue_diagnostics();
-            serde_json::json!({
-                "expired_at_enqueue": d.expired_at_enqueue,
-                "expired_i2np_in_queue": d.expired_i2np_in_queue,
-                "expired_local_hold": d.expired_local_hold,
-                "expired_stage_pop": d.expired_stage_pop,
-                "expired_stage_drain": d.expired_stage_drain,
-                "expired_role_participant": d.expired_role_participant,
-                "expired_role_gateway": d.expired_role_gateway,
-                "expired_role_endpoint": d.expired_role_endpoint,
-                "expired_role_build_relay": d.expired_role_build_relay,
-                "refused_send_no_session_transit": d.refused_send_no_session_transit,
-                "refused_send_obep_netdb_miss": d.refused_send_obep_netdb_miss,
-                "refused_send_dial_queue_full": d.refused_send_dial_queue_full,
-                "refused_send_transport_err": d.refused_send_transport_err,
-                "refused_send_timeout": d.refused_send_timeout,
-            })
-        });
+        let diag_json = transit_tm.map(|t| forward_diag_snapshot_json(t.forward_queue_diagnostics()));
         #[cfg(not(feature = "spec-tunnels"))]
         let diag_json = {
             let _ = transit_tm;
             None::<serde_json::Value>
         };
         let (dial_json, dispatcher_json) = if let Some(c) = transit_ctx {
-            let tp = c.transit_pending_stats();
-            let dd = c.dial_dispatcher_stats();
             (
-                serde_json::json!({
-                    "pending_peers": tp.pending_peers,
-                    "pending_messages": tp.pending_messages,
-                    "queued": tp.queued,
-                    "refused_expired": tp.refused_expired,
-                    "refused_per_peer_cap": tp.refused_per_peer_cap,
-                    "evicted_peers": tp.evicted_peers,
-                    "evicted_messages": tp.evicted_messages,
-                    "expired_on_prune": tp.expired_on_prune,
-                    "expired_on_sweep": tp.expired_on_sweep,
-                    "late_session_flushed": tp.late_session_flushed,
-                    "flushed_sent": tp.flushed_sent,
-                    "flushed_expired_before_limiter": tp.flushed_expired_before_limiter,
-                    "flushed_expired_in_limiter": tp.flushed_expired_in_limiter,
-                    "flushed_requeued": tp.flushed_requeued,
-                    "flushed_requeue_dropped": tp.flushed_requeue_dropped,
-                    "flushed_closed_dropped": tp.flushed_closed_dropped,
-                }),
-                serde_json::json!({
-                    "active_dials": dd.active_dials,
-                    "demand_enqueued": dd.demand_enqueued,
-                    "demand_deduped": dd.demand_deduped,
-                    "demand_dropped_backlog": dd.demand_dropped_backlog,
-                    "skipped_has_session": dd.skipped_has_session,
-                    "skipped_in_flight": dd.skipped_in_flight,
-                    "skipped_unreachable": dd.skipped_unreachable,
-                    "deferred_no_slot": dd.deferred_no_slot,
-                    "dial_started": dd.dial_started,
-                    "dial_succeeded": dd.dial_succeeded,
-                    "dial_failed": dd.dial_failed,
-                    "dial_timeout": dd.dial_timeout,
-                    "demand_wait_count": dd.demand_wait_count,
-                    "demand_wait_mean_ms": dd.demand_wait_mean_ms,
-                    "demand_wait_max_ms": dd.demand_wait_max_ms,
-                    "dial_connect_count": dd.dial_connect_count,
-                    "dial_connect_mean_ms": dd.dial_connect_mean_ms,
-                    "dial_connect_max_ms": dd.dial_connect_max_ms,
-                }),
+                transit_pending_snapshot_json(c.transit_pending_stats()),
+                dial_dispatcher_snapshot_json(c.dial_dispatcher_stats()),
             )
         } else {
             (serde_json::Value::Null, serde_json::Value::Null)
@@ -7059,7 +6998,8 @@ const DIAG_STATE_STREAMING_OUTBOX: u32 = 1 << 5;
 const DIAG_STATE_STREAMING_MTU: u32 = 1 << 6;
 const DIAG_STATE_PROFILING_SUMMARY: u32 = 1 << 7;
 const DIAG_STATE_TUNNELS: u32 = 1 << 8;
-const DIAG_STATE_ALL: u32 = (1 << 9) - 1;
+const DIAG_STATE_DIAL_DISPATCHER: u32 = 1 << 9;
+const DIAG_STATE_ALL: u32 = (1 << 10) - 1;
 
 fn diag_state_bit(name: &str) -> Option<u32> {
     match name {
@@ -7072,8 +7012,124 @@ fn diag_state_bit(name: &str) -> Option<u32> {
         "streaming_mtu" => Some(DIAG_STATE_STREAMING_MTU),
         "profiling_summary" => Some(DIAG_STATE_PROFILING_SUMMARY),
         "tunnels" => Some(DIAG_STATE_TUNNELS),
+        "dial_dispatcher" => Some(DIAG_STATE_DIAL_DISPATCHER),
         _ => None,
     }
+}
+
+#[cfg(feature = "spec-tunnels")]
+fn forward_diag_snapshot_json(d: crate::tunnel::ForwardDiagSnapshot) -> serde_json::Value {
+    serde_json::json!({
+        "expired_at_enqueue": d.expired_at_enqueue,
+        "expired_i2np_in_queue": d.expired_i2np_in_queue,
+        "expired_local_hold": d.expired_local_hold,
+        "expired_stage_pop": d.expired_stage_pop,
+        "expired_stage_drain": d.expired_stage_drain,
+        "expired_role_participant": d.expired_role_participant,
+        "expired_role_gateway": d.expired_role_gateway,
+        "expired_role_endpoint": d.expired_role_endpoint,
+        "expired_role_build_relay": d.expired_role_build_relay,
+        "refused_send_no_session_transit": d.refused_send_no_session_transit,
+        "refused_send_obep_netdb_miss": d.refused_send_obep_netdb_miss,
+        "refused_send_peer_unreachable": d.refused_send_peer_unreachable,
+        "refused_send_dial_backoff": d.refused_send_dial_backoff,
+        "refused_send_expired_before_queue": d.refused_send_expired_before_queue,
+        "refused_send_dial_queue_full": d.refused_send_dial_queue_full,
+        "refused_send_transport_err": d.refused_send_transport_err,
+        "refused_send_timeout": d.refused_send_timeout,
+    })
+}
+
+fn transit_pending_snapshot_json(tp: crate::context::TransitPendingSnapshot) -> serde_json::Value {
+    serde_json::json!({
+        "pending_peers": tp.pending_peers,
+        "pending_messages": tp.pending_messages,
+        "in_flush": tp.in_flush,
+        "demand_total": tp.demand_total,
+        "queued": tp.queued,
+        "refused_expired": tp.refused_expired,
+        "refused_per_peer_cap": tp.refused_per_peer_cap,
+        "evicted_peers": tp.evicted_peers,
+        "evicted_messages": tp.evicted_messages,
+        "expired_on_prune": tp.expired_on_prune,
+        "expired_on_sweep": tp.expired_on_sweep,
+        "late_session_flushed": tp.late_session_flushed,
+        "flushed_sent": tp.flushed_sent,
+        "flushed_expired_before_limiter": tp.flushed_expired_before_limiter,
+        "flushed_expired_in_limiter": tp.flushed_expired_in_limiter,
+        "flushed_requeued": tp.flushed_requeued,
+        "flushed_requeue_dropped": tp.flushed_requeue_dropped,
+        "flushed_closed_dropped": tp.flushed_closed_dropped,
+        "build_rollbacks": tp.build_rollbacks,
+    })
+}
+
+fn dial_dispatcher_snapshot_json(dd: crate::context::DialDispatcherSnapshot) -> serde_json::Value {
+    serde_json::json!({
+        "active_dials": dd.active_dials,
+        "demand_enqueued": dd.demand_enqueued,
+        "demand_deduped": dd.demand_deduped,
+        "demand_dropped_backlog": dd.demand_dropped_backlog,
+        "skipped_has_session": dd.skipped_has_session,
+        "skipped_in_flight": dd.skipped_in_flight,
+        "skipped_unreachable": dd.skipped_unreachable,
+        "skipped_soft_backoff": dd.skipped_soft_backoff,
+        "skipped_already_connected": dd.skipped_already_connected,
+        "skipped_no_candidate": dd.skipped_no_candidate,
+        "deferred_no_slot": dd.deferred_no_slot,
+        "local_waited_in_flight": dd.local_waited_in_flight,
+        "dropped_expired_before_dial": dd.dropped_expired_before_dial,
+        "dropped_low_slack": dd.dropped_low_slack,
+        "dial_started": dd.dial_started,
+        "dial_succeeded": dd.dial_succeeded,
+        "dial_failed": dd.dial_failed,
+        "dial_timeout": dd.dial_timeout,
+        "dial_budget_cancelled": dd.dial_budget_cancelled,
+        "dial_half_open_limited": dd.dial_half_open_limited,
+        "half_open_hits": dd.half_open_hits,
+        "dial_ok_rtt_count": dd.dial_ok_rtt_count,
+        "dial_ok_rtt_mean_ms": dd.dial_ok_rtt_mean_ms,
+        "mode_switches_lifo": dd.mode_switches_lifo,
+        "concurrency_inc": dd.concurrency_inc,
+        "concurrency_dec": dd.concurrency_dec,
+        "fallback_ntcp2_to_ssu2_ok": dd.fallback_ntcp2_to_ssu2_ok,
+        "fallback_ssu2_to_ntcp2_ok": dd.fallback_ssu2_to_ntcp2_ok,
+        "demand_wait_count": dd.demand_wait_count,
+        "demand_wait_mean_ms": dd.demand_wait_mean_ms,
+        "demand_wait_max_ms": dd.demand_wait_max_ms,
+        "demand_wait_local_count": dd.demand_wait_local_count,
+        "demand_wait_local_mean_ms": dd.demand_wait_local_mean_ms,
+        "demand_wait_local_max_ms": dd.demand_wait_local_max_ms,
+        "demand_wait_transit_count": dd.demand_wait_transit_count,
+        "demand_wait_transit_mean_ms": dd.demand_wait_transit_mean_ms,
+        "demand_wait_transit_max_ms": dd.demand_wait_transit_max_ms,
+        "dial_connect_count": dd.dial_connect_count,
+        "dial_connect_mean_ms": dd.dial_connect_mean_ms,
+        "dial_connect_max_ms": dd.dial_connect_max_ms,
+    })
+}
+
+fn dial_dispatcher_state_json(s: crate::context::DialDispatcherStateSnapshot) -> serde_json::Value {
+    serde_json::json!({
+        "target_concurrency": s.target_concurrency,
+        "active_dials": s.active_dials,
+        "active_ssu2_dials": s.active_ssu2_dials,
+        "ssu2_quota_limit": s.ssu2_quota_limit,
+        "transit_queue_mode": s.transit_queue_mode,
+        "pending_demand_local": s.pending_demand_local,
+        "pending_demand_transit": s.pending_demand_transit,
+        "pending_demand_warmup": s.pending_demand_warmup,
+        "pending_demand_unique_peers": s.pending_demand_unique_peers,
+        "pending_local_peers": s.pending_local_peers,
+        "pending_local_messages": s.pending_local_messages,
+        "pending_local_live_messages": s.pending_local_live_messages,
+        "pending_transit_peers": s.pending_transit_peers,
+        "pending_transit_messages": s.pending_transit_messages,
+        "pending_transit_live_messages": s.pending_transit_live_messages,
+        "transit_in_flush": s.transit_in_flush,
+        "ssu2_outbound_half_open": s.ssu2_outbound_half_open,
+        "ssu2_half_open_limit": s.ssu2_half_open_limit,
+    })
 }
 
 fn parse_diag_groups_query(

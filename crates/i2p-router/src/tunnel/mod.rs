@@ -275,12 +275,14 @@ enum DialOutcome {
 /// rather than the local one. When `allow_transit_dial` is true, the isolated
 /// transit dial queue opens for `Endpoint` and `BuildRelay` messages, while
 /// participant and gateway cells remain refused.
+#[allow(clippy::too_many_arguments)]
 async fn send_with_dial_counted(
     ctx: &RouterContext,
     peer: &[u8; 32],
     msg: I2npOutbound,
     dial_queued: &AtomicU64,
     send_failed: &AtomicU64,
+    local_send_failed: Option<&AtomicU64>,
     class: SendClass,
     allow_transit_dial: bool,
 ) -> DialOutcome {
@@ -295,9 +297,12 @@ async fn send_with_dial_counted(
                     // wait for a dialed session, but it waits in the isolated
                     // short-TTL transit queue, never in the local queue and never
                     // as a stream of cells.
-                    ctx.request_connect(peer);
+                    ctx.note_transit_dial_demand();
                     let queued = ctx.queue_transit_i2np(*peer, msg);
                     if queued {
+                        if !ctx.flush_transit_pending_if_session_ready(peer).await {
+                            ctx.request_connect_class(peer, crate::context::DialClass::Transit);
+                        }
                         dial_queued.fetch_add(1, Ordering::Relaxed);
                     } else {
                         send_failed.fetch_add(1, Ordering::Relaxed);
@@ -320,9 +325,8 @@ async fn send_with_dial_counted(
                 // cell could be flushed, its 2 s hold limit has long passed, so it
                 // would only occupy a slot that a live send could use, and it would
                 // bypass the generation and backlog checks of the forward path. The
-                // dial itself is still requested, so the hop becomes reachable for
-                // the next cell.
-                ctx.request_connect(peer);
+                // dial itself is still requested as low-priority warmup.
+                ctx.request_connect_class(peer, crate::context::DialClass::Warmup);
                 send_failed.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(
                     peer = %hex::encode(&peer[..8]),
@@ -331,12 +335,17 @@ async fn send_with_dial_counted(
                 );
                 return DialOutcome::Refused;
             }
-            ctx.request_connect(peer);
             let queued = ctx.queue_i2np(*peer, msg);
             if queued {
+                if !ctx.flush_pending_if_session_ready(peer).await {
+                    ctx.request_connect_class(peer, crate::context::DialClass::Local);
+                }
                 dial_queued.fetch_add(1, Ordering::Relaxed);
             } else {
                 send_failed.fetch_add(1, Ordering::Relaxed);
+                if let Some(local_fail) = local_send_failed {
+                    local_fail.fetch_add(1, Ordering::Relaxed);
+                }
             }
             // These counters can be read together: a rising `send_failed` with a flat `dial_queued` means the dial-on-demand queue is full, as happens in a burst toward many cold peers, while a rising `dial_queued` alone means the peers are simply not there; without the error class, the two conditions look identical at `/api/status`.
             tracing::debug!(
@@ -1000,6 +1009,17 @@ impl Default for ShardedTransit {
     }
 }
 
+/// Bounded top-N snapshot of active transit tunnels plus router-wide aggregates,
+/// avoiding cloning all 3k-10k tunnels on every `/api/transit` poll.
+#[cfg(feature = "spec-tunnels")]
+#[derive(Debug, Clone, Default)]
+pub struct TransitTopSnapshot {
+    pub active_top: Vec<TransitTunnelInfo>,
+    pub total_active: usize,
+    pub inactive: usize,
+    pub total_reserved_bw_kbps: u64,
+}
+
 #[cfg(feature = "spec-tunnels")]
 impl ShardedTransit {
     /// This is the shared fragment memory budget for transit OBEP assemblers, which
@@ -1066,6 +1086,26 @@ impl ShardedTransit {
     pub fn remove(&self, tunnel_id: u32) -> bool {
         let removed = self.shard(tunnel_id).remove(&tunnel_id);
         if let Some(tr) = removed {
+            self.count.fetch_sub(1, Ordering::Relaxed);
+            if tr.reserved_bw_kbps > 0 {
+                self.reserved_bw_kbps
+                    .fetch_sub(tr.reserved_bw_kbps as u64, Ordering::Relaxed);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes `tunnel_id` only if its incarnation still matches `generation`,
+    /// releasing its Proposal 168 `reserved_bw_kbps` atomically without risking
+    /// deletion of a newer tunnel that reused `tunnel_id`.
+    pub fn remove_if_generation(&self, tunnel_id: u32, generation: u64) -> bool {
+        let mut shard = self.shard(tunnel_id);
+        if shard.get(&tunnel_id).map(|t| t.generation) != Some(generation) {
+            return false;
+        }
+        if let Some(tr) = shard.remove(&tunnel_id) {
             self.count.fetch_sub(1, Ordering::Relaxed);
             if tr.reserved_bw_kbps > 0 {
                 self.reserved_bw_kbps
@@ -1160,34 +1200,91 @@ impl ShardedTransit {
     }
 
     /// Takes a snapshot for the web console, one shard at a time so the whole table never rests under one lock.
+    #[allow(dead_code)]
     pub fn snapshot(&self) -> Vec<TransitTunnelInfo> {
         let mut out = Vec::with_capacity(self.len());
         for shard in &self.shards {
             let shard = shard.lock().unwrap_or_else(|e| e.into_inner());
-            out.extend(shard.iter().map(|(id, t)| {
-                let (next_peer, next_tunnel_id) = if t.is_endpoint {
-                    (None, 0)
-                } else {
-                    (Some(t.next_peer), t.next_tunnel_id)
-                };
-                TransitTunnelInfo {
-                    tunnel_id: *id,
-                    recv_from: t.recv_from,
-                    next_peer,
-                    next_tunnel_id,
-                    created_ms: t.created_ms,
-                    expires_ms: t.created_ms + TRANSIT_TUNNEL_MAX_AGE_MS,
-                    messages: t.counters.messages(),
-                    bytes: t.counters.bytes(),
-                    is_gateway: t.is_gateway,
-                    is_endpoint: t.is_endpoint,
-                    reserved_bw_kbps: t.reserved_bw_kbps,
-                    gw_limit_kbps: t.gw_limiter.as_ref().map(|l| l.limit_kbps()),
-                    gw_rate_limited: t.gw_limiter.as_ref().map(|l| l.dropped()).unwrap_or(0),
-                }
-            }));
+            out.extend(shard.iter().map(|(id, t)| Self::info_of(*id, t)));
         }
         out
+    }
+
+    fn info_of(id: u32, t: &TransitTunnel) -> TransitTunnelInfo {
+        let (next_peer, next_tunnel_id) = if t.is_endpoint {
+            (None, 0)
+        } else {
+            (Some(t.next_peer), t.next_tunnel_id)
+        };
+        TransitTunnelInfo {
+            tunnel_id: id,
+            recv_from: t.recv_from,
+            next_peer,
+            next_tunnel_id,
+            created_ms: t.created_ms,
+            expires_ms: t.created_ms + TRANSIT_TUNNEL_MAX_AGE_MS,
+            messages: t.counters.messages(),
+            bytes: t.counters.bytes(),
+            is_gateway: t.is_gateway,
+            is_endpoint: t.is_endpoint,
+            reserved_bw_kbps: t.reserved_bw_kbps,
+            gw_limit_kbps: t.gw_limiter.as_ref().map(|l| l.limit_kbps()),
+            gw_rate_limited: t.gw_limiter.as_ref().map(|l| l.dropped()).unwrap_or(0),
+        }
+    }
+
+    /// Collects the top `limit` active transit tunnels (by `messages` descending)
+    /// plus exact aggregate counts across all 32 shards without allocating a
+    /// `TransitTunnelInfo` for every inactive or low-volume tunnel.
+    pub fn snapshot_top(&self, limit: usize) -> TransitTopSnapshot {
+        let mut top: Vec<TransitTunnelInfo> = Vec::with_capacity(limit.saturating_add(1));
+        let mut min_pos: Option<(usize, u64)> = None;
+        let mut total_active = 0usize;
+        let mut inactive = 0usize;
+        let mut total_reserved_bw_kbps = 0u64;
+
+        for shard in &self.shards {
+            let shard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for (&id, t) in shard.iter() {
+                total_reserved_bw_kbps =
+                    total_reserved_bw_kbps.saturating_add(t.reserved_bw_kbps as u64);
+                let msgs = t.counters.messages();
+                if msgs == 0 {
+                    inactive += 1;
+                    continue;
+                }
+                total_active += 1;
+                if limit == 0 {
+                    continue;
+                }
+                if top.len() < limit {
+                    top.push(Self::info_of(id, t));
+                    if top.len() == limit {
+                        min_pos = top
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, x)| x.messages)
+                            .map(|(i, x)| (i, x.messages));
+                    }
+                } else if let Some((idx, cur_min)) = min_pos {
+                    if msgs > cur_min {
+                        top[idx] = Self::info_of(id, t);
+                        min_pos = top
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, x)| x.messages)
+                            .map(|(i, x)| (i, x.messages));
+                    }
+                }
+            }
+        }
+        top.sort_by_key(|info| std::cmp::Reverse(info.messages));
+        TransitTopSnapshot {
+            active_top: top,
+            total_active,
+            inactive,
+            total_reserved_bw_kbps,
+        }
     }
 
     /// Drops tunnels past their life of 660 s, or earlier when they never carried a
@@ -1229,6 +1326,36 @@ impl ShardedTransit {
             for t in shard.values_mut() {
                 if let Some(asm) = t.assembler.as_deref_mut() {
                     asm.cleanup(expiry_ms);
+                }
+            }
+        }
+    }
+
+    /// Collects per-peer transit tunnel counts and Proposal 168 pinned peers
+    /// (`reserved_bw_kbps > 0`) in one short synchronous scan across the 32
+    /// shards, without holding any shard lock across an `.await`.
+    pub fn collect_reaper_peers(
+        &self,
+        pinned: &mut std::collections::HashSet<[u8; 32]>,
+        transit_counts: &mut HashMap<[u8; 32], u32>,
+    ) {
+        for shard in &self.shards {
+            let shard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for t in shard.values() {
+                let has_next = !t.is_endpoint && t.next_peer != [0u8; 32];
+                if has_next {
+                    *transit_counts.entry(t.next_peer).or_insert(0) += 1;
+                    if t.reserved_bw_kbps > 0 {
+                        pinned.insert(t.next_peer);
+                    }
+                }
+                if let Some(prev) = t.recv_from {
+                    if !has_next || prev != t.next_peer {
+                        *transit_counts.entry(prev).or_insert(0) += 1;
+                    }
+                    if t.reserved_bw_kbps > 0 {
+                        pinned.insert(prev);
+                    }
                 }
             }
         }
@@ -1322,6 +1449,9 @@ enum DeadlineSource {
 enum RefusedSendCause {
     NoSessionTransit,
     ObepNetdbMiss,
+    PeerUnreachable,
+    DialBackoff,
+    ExpiredBeforeQueue,
     DialQueueFull,
     TransportErr,
     Timeout,
@@ -1342,6 +1472,9 @@ struct ForwardDiagCounters {
     expired_role_build_relay: AtomicU64,
     refused_send_no_session_transit: AtomicU64,
     refused_send_obep_netdb_miss: AtomicU64,
+    refused_send_peer_unreachable: AtomicU64,
+    refused_send_dial_backoff: AtomicU64,
+    refused_send_expired_before_queue: AtomicU64,
     refused_send_dial_queue_full: AtomicU64,
     refused_send_transport_err: AtomicU64,
     refused_send_timeout: AtomicU64,
@@ -1362,6 +1495,9 @@ pub struct ForwardDiagSnapshot {
     pub expired_role_build_relay: u64,
     pub refused_send_no_session_transit: u64,
     pub refused_send_obep_netdb_miss: u64,
+    pub refused_send_peer_unreachable: u64,
+    pub refused_send_dial_backoff: u64,
+    pub refused_send_expired_before_queue: u64,
     pub refused_send_dial_queue_full: u64,
     pub refused_send_transport_err: u64,
     pub refused_send_timeout: u64,
@@ -1424,6 +1560,18 @@ impl ForwardDiagCounters {
                 self.refused_send_obep_netdb_miss
                     .fetch_add(1, Ordering::Relaxed);
             }
+            RefusedSendCause::PeerUnreachable => {
+                self.refused_send_peer_unreachable
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            RefusedSendCause::DialBackoff => {
+                self.refused_send_dial_backoff
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            RefusedSendCause::ExpiredBeforeQueue => {
+                self.refused_send_expired_before_queue
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             RefusedSendCause::DialQueueFull => {
                 self.refused_send_dial_queue_full
                     .fetch_add(1, Ordering::Relaxed);
@@ -1455,6 +1603,15 @@ impl ForwardDiagCounters {
             refused_send_obep_netdb_miss: self
                 .refused_send_obep_netdb_miss
                 .load(Ordering::Relaxed),
+            refused_send_peer_unreachable: self
+                .refused_send_peer_unreachable
+                .load(Ordering::Relaxed),
+            refused_send_dial_backoff: self
+                .refused_send_dial_backoff
+                .load(Ordering::Relaxed),
+            refused_send_expired_before_queue: self
+                .refused_send_expired_before_queue
+                .load(Ordering::Relaxed),
             refused_send_dial_queue_full: self
                 .refused_send_dial_queue_full
                 .load(Ordering::Relaxed),
@@ -1476,6 +1633,12 @@ impl ForwardDiagCounters {
         self.refused_send_no_session_transit
             .store(0, Ordering::Relaxed);
         self.refused_send_obep_netdb_miss
+            .store(0, Ordering::Relaxed);
+        self.refused_send_peer_unreachable
+            .store(0, Ordering::Relaxed);
+        self.refused_send_dial_backoff
+            .store(0, Ordering::Relaxed);
+        self.refused_send_expired_before_queue
             .store(0, Ordering::Relaxed);
         self.refused_send_dial_queue_full
             .store(0, Ordering::Relaxed);
@@ -1505,6 +1668,9 @@ struct ForwardItem {
     deadline_ms: u64,
     /// This is the instant when the inbound worker accepted the message, kept as the item's birth time in the queue.
     enqueued: std::time::Instant,
+    /// Optional RAII rollback guard for an accepted transit `BuildRelay`,
+    /// disarmed when handed to a transport channel and firing if dropped early.
+    rollback: Option<crate::context::TransitRollback>,
 }
 
 /// This describes what one forward queue looks like at this moment, for tests and diagnostics.
@@ -2440,6 +2606,20 @@ impl ForwardQueue {
         tunnel_id: u32,
         generation: u64,
     ) -> ForwardOutcome {
+        self.enqueue_with_rollback(sink, peer, msg, role, tunnel_id, generation, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_with_rollback(
+        self: &std::sync::Arc<Self>,
+        sink: std::sync::Arc<ForwardSink>,
+        peer: [u8; 32],
+        msg: I2npOutbound,
+        role: ForwardRole,
+        tunnel_id: u32,
+        generation: u64,
+        rollback: Option<crate::context::TransitRollback>,
+    ) -> ForwardOutcome {
         let bytes = msg.approx_size();
         let now = now_ms();
         let (deadline, deadline_source) = match &msg {
@@ -2466,6 +2646,7 @@ impl ForwardQueue {
             generation,
             deadline_ms: deadline,
             enqueued: std::time::Instant::now(),
+            rollback,
         };
         let shard = self.shard(&peer);
         let first_attempt = {
@@ -2542,6 +2723,7 @@ impl ForwardQueue {
                     generation,
                     deadline_ms: deadline,
                     enqueued: std::time::Instant::now(),
+                    rollback: None,
                 }
             })
             .collect();
@@ -2706,6 +2888,7 @@ impl ForwardQueue {
                 item.role == ForwardRole::Endpoint || item.role == ForwardRole::BuildRelay;
             // A single `sessions_read()` lookup combines the backlog check, the
             // session existence check, and the transport hand-off.
+            let mut rollback = item.rollback;
             let outcome = match tokio::time::timeout(
                 remaining,
                 sink.ctx.send_i2np_owned_if_not_backlogged(
@@ -2716,11 +2899,18 @@ impl ForwardQueue {
             )
             .await
             {
-                Ok(Ok(())) => DialOutcome::Sent,
+                Ok(Ok(())) => {
+                    if let Some(rb) = rollback.as_mut() {
+                        rb.disarm();
+                    }
+                    DialOutcome::Sent
+                }
                 Ok(Err(crate::context::TransitSendError::Backlogged(_, cause, kind))) => {
                     sink.send_failed.fetch_add(1, Ordering::Relaxed);
                     let mut g = shard.lock().unwrap_or_else(|e| e.into_inner());
                     g.count_backlogged(cause, kind);
+                    drop(g);
+                    drop(rollback);
                     continue;
                 }
                 Ok(Err(crate::context::TransitSendError::NoSession(msg))) => {
@@ -2746,34 +2936,36 @@ impl ForwardQueue {
                                     .diag
                                     .record_refused_send(RefusedSendCause::ObepNetdbMiss);
                                 note_forward_drop();
+                                drop(rollback);
                                 continue;
                             }
                         }
                     }
                     if allow_transit_dial {
-                        if sink.ctx.queue_transit_i2np_with_deadline(
+                        self.handle_transit_dial_fallback(
+                            &sink,
                             item.peer,
                             msg,
                             effective_deadline_ms,
-                        ) {
-                            // Closes the TOCTOU window between NoSession, register_session, and queue: if a session appeared in between, drain immediately; otherwise request a dial.
-                            if !sink
-                                .ctx
-                                .flush_transit_pending_if_session_ready(&item.peer)
-                                .await
-                            {
-                                sink.ctx.request_connect(&item.peer);
-                            }
-                            sink.dial_queued.fetch_add(1, Ordering::Relaxed);
-                            DialOutcome::Queued
-                        } else {
-                            sink.send_failed.fetch_add(1, Ordering::Relaxed);
-                            self.counters
-                                .diag
-                                .record_refused_send(RefusedSendCause::DialQueueFull);
-                            DialOutcome::Refused
-                        }
+                            rollback.take(),
+                        )
+                        .await
                     } else {
+                        // A live Participant/Gateway hop lost its session (e.g. remote TCP
+                        // reset): drop this cell cleanly (preserving `NoSessionTransit`
+                        // semantics) and fire a single coalesced `Warmup`-class re-dial so
+                        // subsequent cells of the 10-minute tunnel heal without contending
+                        // with `Local`/`BuildRelay` dials (and without tripping the
+                        // pending-buffer deadline check required by `DialClass::Transit`).
+                        if sink.netdb.get().is_some()
+                            && !sink.ctx.is_transit_dial_backed_off(&item.peer)
+                            && !sink.ctx.profiles().is_unreachable(&item.peer).await
+                        {
+                            sink.ctx.request_connect_class(
+                                &item.peer,
+                                crate::context::DialClass::Warmup,
+                            );
+                        }
                         sink.send_failed.fetch_add(1, Ordering::Relaxed);
                         self.counters
                             .diag
@@ -2783,27 +2975,14 @@ impl ForwardQueue {
                 }
                 Ok(Err(crate::context::TransitSendError::Failed(msg, _e))) => {
                     if allow_transit_dial {
-                        if sink.ctx.queue_transit_i2np_with_deadline(
+                        self.handle_transit_dial_fallback(
+                            &sink,
                             item.peer,
                             msg,
                             effective_deadline_ms,
-                        ) {
-                            if !sink
-                                .ctx
-                                .flush_transit_pending_if_session_ready(&item.peer)
-                                .await
-                            {
-                                sink.ctx.request_connect(&item.peer);
-                            }
-                            sink.dial_queued.fetch_add(1, Ordering::Relaxed);
-                            DialOutcome::Queued
-                        } else {
-                            sink.send_failed.fetch_add(1, Ordering::Relaxed);
-                            self.counters
-                                .diag
-                                .record_refused_send(RefusedSendCause::DialQueueFull);
-                            DialOutcome::Refused
-                        }
+                            rollback.take(),
+                        )
+                        .await
                     } else {
                         sink.send_failed.fetch_add(1, Ordering::Relaxed);
                         self.counters
@@ -2849,6 +3028,112 @@ impl ForwardQueue {
                         .fetch_add(1, Ordering::Relaxed);
                     note_forward_drop();
                 }
+            }
+        }
+    }
+
+    async fn handle_transit_dial_fallback(
+        &self,
+        sink: &ForwardSink,
+        peer: [u8; 32],
+        mut msg: I2npOutbound,
+        effective_deadline_ms: u64,
+        mut rollback: Option<crate::context::TransitRollback>,
+    ) -> DialOutcome {
+        // Count every transit message needing a session *before* backoff/unreachable
+        // filtering so A/B delivery fractions share one common denominator.
+        sink.ctx.note_transit_dial_demand();
+
+        let soft_backed_off = sink.ctx.is_transit_dial_backed_off(&peer);
+        let unreachable = if soft_backed_off {
+            false
+        } else {
+            sink.ctx.profiles().is_unreachable(&peer).await
+        };
+        if soft_backed_off || unreachable {
+            let now = now_ms();
+            if now >= effective_deadline_ms {
+                sink.send_failed.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .diag
+                    .record_refused_send(RefusedSendCause::ExpiredBeforeQueue);
+                return DialOutcome::Refused;
+            }
+            let refuse_cause = if soft_backed_off {
+                RefusedSendCause::DialBackoff
+            } else {
+                RefusedSendCause::PeerUnreachable
+            };
+            // A session may have appeared while awaiting the profile lock;
+            // re-check the live route before refusing.
+            if sink.ctx.has_session(&peer).await {
+                let rem = std::time::Duration::from_millis(effective_deadline_ms - now);
+                match tokio::time::timeout(
+                    rem,
+                    sink.ctx
+                        .send_i2np_owned_if_not_backlogged(&peer, msg, SendClass::Transit),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        if let Some(rb) = rollback.as_mut() {
+                            rb.disarm();
+                        }
+                        return DialOutcome::Sent;
+                    }
+                    Ok(Err(crate::context::TransitSendError::NoSession(returned)))
+                    | Ok(Err(crate::context::TransitSendError::Failed(returned, _))) => {
+                        msg = returned;
+                    }
+                    Ok(Err(crate::context::TransitSendError::Backlogged(..))) => {
+                        sink.send_failed.fetch_add(1, Ordering::Relaxed);
+                        self.counters.diag.record_refused_send(refuse_cause);
+                        return DialOutcome::Refused;
+                    }
+                    Err(_) => {
+                        sink.send_failed.fetch_add(1, Ordering::Relaxed);
+                        self.counters
+                            .diag
+                            .record_refused_send(RefusedSendCause::Timeout);
+                        return DialOutcome::Refused;
+                    }
+                }
+            }
+            drop(msg);
+            sink.send_failed.fetch_add(1, Ordering::Relaxed);
+            self.counters.diag.record_refused_send(refuse_cause);
+            return DialOutcome::Refused;
+        }
+
+        match sink.ctx.queue_transit_i2np_with_deadline_and_rollback(
+            peer,
+            msg,
+            effective_deadline_ms,
+            rollback.take(),
+        ) {
+            crate::context::TransitQueueInsert::Queued => {
+                // Closes the TOCTOU window between NoSession, register_session, and queue:
+                // if a session appeared in between, drain immediately; otherwise request a dial.
+                if !sink.ctx.flush_transit_pending_if_session_ready(&peer).await {
+                    sink.ctx
+                        .request_connect_class(&peer, crate::context::DialClass::Transit);
+                }
+                sink.dial_queued.fetch_add(1, Ordering::Relaxed);
+                DialOutcome::Queued
+            }
+            crate::context::TransitQueueInsert::RefusedExpired => {
+                sink.send_failed.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .diag
+                    .record_refused_send(RefusedSendCause::ExpiredBeforeQueue);
+                DialOutcome::Refused
+            }
+            crate::context::TransitQueueInsert::RefusedPerPeerCap => {
+                sink.send_failed.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .diag
+                    .record_refused_send(RefusedSendCause::DialQueueFull);
+                DialOutcome::Refused
             }
         }
     }
@@ -3787,6 +4072,10 @@ pub struct TunnelManager {
     dial_queued: Arc<AtomicU64>,
     /// This counts tunnel-data sends that could neither be sent nor queued and were therefore dropped.
     send_failed: Arc<AtomicU64>,
+    /// Subset of `send_failed` strictly attributable to our own local first-hop
+    /// tunnel sends (`send_with_dial` / `send_with_dial_batch`), excluding transit
+    /// `ForwardQueue` refusals.
+    local_send_failed: Arc<AtomicU64>,
     /// This counts transit IBGW message batches dropped because they exceeded the Proposal 168 per-tunnel rate limit (`l`).
     gw_rate_limited: Arc<AtomicU64>,
     /// The OBEP miss counter and rate limiter shared with the forward queue's drain
@@ -3836,6 +4125,7 @@ impl Default for TunnelManager {
             iv_replay: Arc::new(ShardedIvReplay::default()),
             dial_queued: Arc::new(AtomicU64::new(0)),
             send_failed: Arc::new(AtomicU64::new(0)),
+            local_send_failed: Arc::new(AtomicU64::new(0)),
             gw_rate_limited: Arc::new(AtomicU64::new(0)),
             obep: Arc::new(ObepMissBook::default()),
             out_pin_reuse: Arc::new(AtomicU64::new(0)),
@@ -3902,6 +4192,7 @@ pub(crate) struct TunnelStatusSnapshot {
     pub unknown_reply_lease_hits: u64,
     pub dial_queued: u64,
     pub send_failed: u64,
+    pub local_send_failed: u64,
     pub transit_reserved_bw_kbps: u64,
     pub transit_gw_rate_limited: u64,
     pub loss: TunnelLossSnapshot,
@@ -4031,6 +4322,51 @@ impl TunnelManager {
         msg: I2npOutbound,
     ) -> ForwardOutcome {
         self.enqueue_forward(ctx, peer, msg, ForwardRole::BuildRelay, 0, 0)
+    }
+
+    /// Like [`Self::enqueue_transit_build`], binding an accepted transit tunnel's
+    /// `(tunnel_id, generation)` to an RAII [`crate::context::TransitRollback`]
+    /// guard. If the build relay fails, expires, or is evicted anywhere in
+    /// `ForwardQueue`, `pending_transit_sends`, or `flush_pending` before reaching
+    /// a transport channel, the tunnel and its Proposal 168 `reserved_bw_kbps`
+    /// are rolled back automatically.
+    #[cfg(feature = "spec-tunnels")]
+    pub fn enqueue_transit_build_registered(
+        &self,
+        ctx: &RouterContext,
+        peer: [u8; 32],
+        msg: I2npOutbound,
+        tunnel_id: u32,
+        generation: u64,
+    ) -> ForwardOutcome {
+        let sink = self.forward.sink(
+            ctx,
+            &self.transit,
+            &self.dial_queued,
+            &self.send_failed,
+            &self.obep,
+        );
+        let transit = Arc::clone(&self.transit);
+        let ctx_rb = ctx.clone();
+        let rollback = crate::context::TransitRollback::new(move || {
+            if transit.remove_if_generation(tunnel_id, generation) {
+                ctx_rb.note_transit_build_rollback();
+                tracing::debug!(
+                    tid = tunnel_id,
+                    generation,
+                    "rolled back transit tunnel and Proposal 168 reservation after BuildRelay drop"
+                );
+            }
+        });
+        self.forward.enqueue_with_rollback(
+            sink,
+            peer,
+            msg,
+            ForwardRole::BuildRelay,
+            tunnel_id,
+            generation,
+            Some(rollback),
+        )
     }
 
     /// This answers whether the forward queue can still take a `bytes`-sized relay
@@ -6736,12 +7072,15 @@ impl TunnelManager {
         match ctx.send_i2np_batch_owned(peer, msgs, SendClass::Local).await {
             Ok(()) => DialOutcome::Sent,
             Err((msgs, e)) => {
-                ctx.request_connect(peer);
                 let queued = ctx.queue_i2np_batch(*peer, msgs);
                 if queued {
+                    if !ctx.flush_pending_if_session_ready(peer).await {
+                        ctx.request_connect_class(peer, crate::context::DialClass::Local);
+                    }
                     self.dial_queued.fetch_add(count, Ordering::Relaxed);
                 } else {
                     self.send_failed.fetch_add(count, Ordering::Relaxed);
+                    self.local_send_failed.fetch_add(count, Ordering::Relaxed);
                 }
                 tracing::debug!(
                     peer = %hex::encode(&peer[..8]),
@@ -6792,6 +7131,7 @@ impl TunnelManager {
             msg,
             &self.dial_queued,
             &self.send_failed,
+            Some(&self.local_send_failed),
             class,
             false,
         )
@@ -6936,6 +7276,38 @@ impl TunnelManager {
         is_endpoint: bool,
         prop168: Option<Prop168TransitAdmission>,
     ) -> std::result::Result<Option<u32>, ()> {
+        self.register_transit_with_prop168_gen(
+            tunnel_id,
+            recv_from,
+            next_peer,
+            next_tunnel_id,
+            layer_key,
+            layer_iv_key,
+            is_gateway,
+            is_endpoint,
+            prop168,
+        )
+        .await
+        .map(|(avail, _gen)| avail)
+    }
+
+    /// Like [`Self::register_transit_with_prop168`], also returning the unique
+    /// incarnation `generation` so the caller can bind an RAII `BuildRelay`
+    /// rollback to `(tunnel_id, generation)`.
+    #[cfg(feature = "spec-tunnels")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_transit_with_prop168_gen(
+        &self,
+        tunnel_id: u32,
+        recv_from: Option<[u8; 32]>,
+        next_peer: [u8; 32],
+        next_tunnel_id: u32,
+        layer_key: [u8; 32],
+        layer_iv_key: [u8; 32],
+        is_gateway: bool,
+        is_endpoint: bool,
+        prop168: Option<Prop168TransitAdmission>,
+    ) -> std::result::Result<(Option<u32>, u64), ()> {
         // tunnel_id 0 is reserved in I2P, a hop cannot be both gateway and endpoint
         // (`flags & 0xC0 == 0xC0`), and non-endpoint hops must carry a non-zero
         // next_tunnel_id.
@@ -6984,26 +7356,25 @@ impl TunnelManager {
             }
         }
 
-        let fresh = self.transit.insert(
-            tunnel_id,
-            TransitTunnel::new_with_prop168(
-                recv_from,
-                next_peer,
-                next_tunnel_id,
-                layer_key,
-                layer_iv_key,
-                is_gateway,
-                is_endpoint,
-                self.transit.fragment_budget(),
-                reserved_bw_kbps,
-                gw_limit_kbps,
-            ),
+        let tunnel = TransitTunnel::new_with_prop168(
+            recv_from,
+            next_peer,
+            next_tunnel_id,
+            layer_key,
+            layer_iv_key,
+            is_gateway,
+            is_endpoint,
+            self.transit.fragment_budget(),
+            reserved_bw_kbps,
+            gw_limit_kbps,
         );
+        let generation = tunnel.generation;
+        let fresh = self.transit.insert(tunnel_id, tunnel);
         if !fresh {
             return Err(());
         }
         g.transit_builds_accepted = g.transit_builds_accepted.saturating_add(1);
-        Ok(reply_b_kbps)
+        Ok((reply_b_kbps, generation))
     }
 
     /// This is the total Proposal 168 minimum bandwidth `m` in KBps reserved across live transit tunnels, available in O(1) and lock-free.
@@ -7223,8 +7594,59 @@ impl TunnelManager {
 
     /// Returns a snapshot of every transit tunnel for the web console, leaving sorting and filtering to the caller and carrying the same participating-tunnels fields as the console view.
     #[cfg(feature = "spec-tunnels")]
+    #[allow(dead_code)]
     pub async fn transit_snapshot(&self) -> Vec<TransitTunnelInfo> {
         self.transit.snapshot()
+    }
+
+    /// Returns only the top `limit` active transit tunnels plus aggregate totals
+    /// across all 32 shards for `GET /api/transit`.
+    #[cfg(feature = "spec-tunnels")]
+    pub async fn transit_snapshot_top(&self, limit: usize) -> TransitTopSnapshot {
+        self.transit.snapshot_top(limit)
+    }
+
+    /// Collects peer sets needed by the unified session reaper:
+    /// - `pinned`: first hops of local active/pending outbound tunnels, last
+    ///   hops of local inbound tunnels, and both sides of Proposal 168
+    ///   bandwidth-reserved transit tunnels (`reserved_bw_kbps > 0`).
+    /// - `transit_counts`: active transit tunnel count per peer (both next hop
+    ///   and previous hop) used to compute `Utility / Cost`.
+    pub async fn reaper_tunnel_peers(
+        &self,
+    ) -> (std::collections::HashSet<[u8; 32]>, HashMap<[u8; 32], u32>) {
+        let mut pinned = std::collections::HashSet::new();
+        let mut transit_counts = HashMap::new();
+        #[cfg(feature = "spec-tunnels")]
+        {
+            // Local inbound endpoints' direct senders (last hops).
+            {
+                let inbound = self
+                    .inbound_rt
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                for rt in inbound.values() {
+                    if !rt.closed.load(Ordering::Relaxed) {
+                        if let Some(peer) = rt.last_hop_peer {
+                            pinned.insert(peer);
+                        }
+                    }
+                }
+            }
+            // Local outbound active & pending tunnels' direct first hops.
+            {
+                let g = self.inner.lock().await;
+                for t in g.active.values().chain(g.pending.values()) {
+                    if let Some(first) = t.hop_meta.first() {
+                        pinned.insert(first.peer_key);
+                    }
+                }
+            }
+            // Transit tunnels + Proposal 168 reserved peers across 32 shards.
+            self.transit
+                .collect_reaper_peers(&mut pinned, &mut transit_counts);
+        }
+        (pinned, transit_counts)
     }
 
     /// Creates, or rotates once it is past [`DEFAULT_ACTIVE_TUNNEL_MAX_AGE_MS`] and
@@ -7466,21 +7888,21 @@ impl TunnelManager {
             return (true, Vec::new());
         }
         if is_endpoint {
+            let tid = td.tunnel_id();
             let cell_len = td.data().len();
-            // The endpoint needs the plaintext region, so the layer transform writes into its own buffer rather than disturbing the received cell.
-            let plain = match cipher.encrypt(td.data()) {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(?e, "transit tunnel layer transform failed");
-                    return (true, Vec::new());
-                }
-            };
+            // In-place layer transform reuses the received 1028-byte cell buffer
+            // directly, matching the participant zero-allocation path.
+            let mut payload = td.payload;
+            if let Err(e) = cipher.encrypt_in_place(&mut payload[4..]) {
+                tracing::warn!(?e, "transit tunnel layer transform failed");
+                return (true, Vec::new());
+            }
             // OBEP activity is accounted so active endpoints appear in `/api/transit` and are not prematurely pruned after `TRANSIT_TUNNEL_INACTIVE_MS`.
             counters.record(cell_len);
             // As the far end of someone else's outbound tunnel, the endpoint delivers by delivery instructions, returning local messages to the caller.
-            trace!(from = ?from_peer, tid = td.tunnel_id(), "transit endpoint: parsing inner messages");
+            trace!(from = ?from_peer, tid, "transit endpoint: parsing inner messages");
             let local = self
-                .deliver_plaintext_region(ctx, netdb, td.tunnel_id(), &plain)
+                .deliver_plaintext_region(ctx, netdb, tid, &payload[4..])
                 .await;
             return (true, local);
         }
@@ -7841,11 +8263,12 @@ impl TunnelManager {
                         entry.push(msg.data);
                         continue;
                     }
+                    let data_len = msg.data.len();
                     let gw = I2npMessage {
                         msg_type: I2npMessageType::TunnelGateway,
                         payload: TunnelGatewayMsg {
                             tunnel_id: msg.dest_tunnel_id,
-                            msg: msg.data.clone(),
+                            msg: msg.data,
                         }
                         .encode(),
                     };
@@ -7875,7 +8298,7 @@ impl TunnelManager {
                     }
                     debug!(
                         tid = msg.dest_tunnel_id,
-                        len = msg.data.len(),
+                        len = data_len,
                         "tunnel delivery: forwarded via TunnelGateway"
                     );
                 }
@@ -7891,11 +8314,12 @@ impl TunnelManager {
                         tracing::warn!("router delivery: bad I2NP message");
                         continue;
                     };
+                    let data_len = msg.data.len();
                     if hash == own_hash {
                         // A router-directed message that ends at us, as when another router answers through a tunnel, is delivered locally rather than looking for a session to ourselves, which never exists.
-                        local.push(msg.data.clone());
+                        local.push(msg.data);
                         debug!(
-                            len = msg.data.len(),
+                            len = data_len,
                             "router delivery: addressed to this router; delivered locally"
                         );
                         continue;
@@ -7918,7 +8342,7 @@ impl TunnelManager {
                         tracing::warn!(?hash, "router delivery: forward queue full");
                         continue;
                     }
-                    debug!(len = msg.data.len(), "router delivery: sent to router");
+                    debug!(len = data_len, "router delivery: sent to router");
                 }
                 other => {
                     tracing::warn!(delivery_type = other, "unknown tunnel delivery type");
@@ -8270,6 +8694,7 @@ impl TunnelManager {
         let (transit_count, forward_queued_items, transit_reserved_bw_kbps) = (0usize, 0usize, 0u64);
         let dial_queued = self.dial_queued.load(Ordering::Relaxed);
         let send_failed = self.send_failed.load(Ordering::Relaxed);
+        let local_send_failed = self.local_send_failed.load(Ordering::Relaxed);
         let transit_gw_rate_limited = self.transit_gw_rate_limited();
 
         let g = self.inner.lock().await;
@@ -8355,6 +8780,7 @@ impl TunnelManager {
             unknown_reply_lease_hits,
             dial_queued,
             send_failed,
+            local_send_failed,
             transit_reserved_bw_kbps,
             transit_gw_rate_limited,
             loss,
