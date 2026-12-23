@@ -5842,4 +5842,80 @@ mod p22_stand {
             "second duplicate after ACK must arm Proposal 171 switch"
         );
     }
+
+    #[test]
+    fn receive_queue_enforces_byte_cap_chokes_and_recovers_after_read() {
+        let outbox = Arc::new(Mutex::new(OutboxInner::new()));
+        let mut s = Stream::new_outgoing(outbox.clone(), [0x78; 32], 80);
+        s.send_stream_id = 100;
+        s.recv_stream_id = 200;
+        s.status = StreamStatus::Open;
+        s.last_received_seqn = 0;
+
+        // Fill right up to MAX_RECEIVE_QUEUE_BYTES using 1024-byte payloads.
+        let chunk = vec![0x5Au8; 1024];
+        let max_chunks = (MAX_RECEIVE_QUEUE_BYTES / 1024) as u32;
+        for seq in 1..=max_chunks {
+            let mut pkt = Packet::new_header(200, 100, seq, 0, &[], 0, 0, &[]);
+            pkt.append_bytes(&chunk);
+            s.handle_next_packet(pkt);
+        }
+        assert_eq!(s.receive_queue_bytes, MAX_RECEIVE_QUEUE_BYTES);
+        assert_eq!(s.last_received_seqn, max_chunks as i32);
+
+        // Next data packet exceeds MAX_RECEIVE_QUEUE_BYTES: dropped without
+        // advancing `last_received_seqn`, sets `is_choking3`, and emits a
+        // choking ACK immediately when no ACK was already pending.
+        while outbox.lock().unwrap().pop_front().is_some() {}
+        s.is_ack_send_scheduled = false;
+        let mut overflow = Packet::new_header(200, 100, max_chunks + 1, 0, &[], 0, 0, &[]);
+        overflow.append_bytes(&chunk);
+        s.handle_next_packet(overflow);
+        assert_eq!(s.receive_queue_bytes, MAX_RECEIVE_QUEUE_BYTES);
+        assert_eq!(
+            s.last_received_seqn, max_chunks as i32,
+            "dropped overflow packet must not advance ackThrough"
+        );
+        assert!(
+            outbox.lock().unwrap().pop_front().is_some(),
+            "choking ACK must be emitted on byte overflow"
+        );
+
+        // Once the application drains data, subsequent packets are accepted again.
+        let mut read_buf = vec![0u8; 4096];
+        let drained = s.concatenate_packets(&mut read_buf);
+        assert_eq!(drained, 4096);
+        let mut next_pkt = Packet::new_header(200, 100, max_chunks + 1, 0, &[], 0, 0, &[]);
+        next_pkt.append_bytes(&chunk);
+        s.handle_next_packet(next_pkt);
+        assert_eq!(s.last_received_seqn, (max_chunks + 1) as i32);
+    }
+
+    #[test]
+    fn process_ack_with_unsorted_duplicate_nacks_acknowledges_non_nacked_in_order() {
+        let outbox = Arc::new(Mutex::new(OutboxInner::new()));
+        let mut s = Stream::new_outgoing(outbox, [0x79; 32], 80);
+        s.send_stream_id = 101;
+        s.recv_stream_id = 201;
+        s.status = StreamStatus::Open;
+        s.sequence_number = 10;
+        let now = now_ms();
+        for seq in 1u32..=10 {
+            let mut pkt = Packet::new_header(101, 201, seq, 0, &[], 0, 0, &[]);
+            pkt.send_time = now.saturating_sub(200 - u64::from(seq) * 10);
+            s.sent_packets.insert(seq, pkt);
+        }
+
+        // Unsorted + duplicate NACK list for 3 and 7 with ackThrough = 8.
+        let ack = Packet::new_header(201, 101, 0, 8, &[7, 3, 7], 0, 0, &[]);
+        s.process_ack(&ack);
+
+        // Packets 1, 2, 4, 5, 6, 8 must be acknowledged and removed; 3, 7, 9, 10 remain.
+        let remaining: Vec<u32> = s.sent_packets.keys().copied().collect();
+        assert_eq!(remaining, vec![3, 7, 9, 10]);
+        assert!(s.nacked_packets.contains(&3));
+        assert!(s.nacked_packets.contains(&7));
+        assert_eq!(s.sent_packets[&3].nack_count, 1);
+        assert_eq!(s.sent_packets[&7].nack_count, 1);
+    }
 }

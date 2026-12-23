@@ -217,7 +217,7 @@ async fn send_direct_reply(
     let own = *ctx.identity().ident_hash();
     let known = *ident != [0u8; 32] && *ident != own && netdb.contains_router(ident).await;
     let target = if known { *ident } else { *fallback_peer };
-    ctx.send_i2np(&target, msg).await.is_ok()
+    ctx.send_i2np_best_effort(&target, msg).await.is_ok()
 }
 
 /// Delivers a `TunnelGateway` reply strictly to the reply-tunnel gateway named by
@@ -245,7 +245,7 @@ async fn send_tunnel_gateway_reply(
     let gateway_known = netdb.contains_router(gateway_ident).await;
     let gw_retry = (tunnels.is_some() && gateway_known).then(|| gw.clone());
     let sent = ctx
-        .send_i2np(gateway_ident, I2npOutbound::Auto(gw))
+        .send_i2np_best_effort(gateway_ident, I2npOutbound::Auto(gw))
         .await
         .is_ok();
     if sent {
@@ -578,7 +578,11 @@ impl Hooks {
         backlog: Option<std::sync::Arc<i2p_transport_ntcp2::SessionBacklog>>,
     ) {
         let c = self.ctx.clone();
-        let tx_watch = tx.clone();
+        // Hold only a `WeakSender` outside `RouterContext::sessions`: once the
+        // router evicts or replaces the route, the last strong sender drops
+        // immediately so `run_session_io` sends `Termination(2)` and closes the
+        // TCP socket instead of lingering as a zombie ESTAB socket.
+        let tx_weak = tx.downgrade();
         tokio::spawn(async move {
             // A live session is the strongest evidence of reachability, so the peer's
             // profile is marked connected and cleared of any unreachable mark before the
@@ -591,8 +595,7 @@ impl Hooks {
                 crate::context::SessionMeta::new(crate::context::SessionTransport::Ntcp2, false),
             );
             // At most one session may exist per router, so a replaced sender is dropped
-            // and the old session allowed to wind down, its idle timeout ending it if the
-            // peer stays silent.
+            // and the old session's channel closes immediately.
             if let Some(old) = c.register_session(peer_key, tx).await {
                 drop(old);
                 // Replacing a session is ordinary bookkeeping rather than an anomaly: two
@@ -602,18 +605,14 @@ impl Hooks {
                 tracing::debug!(peer=?peer_key, "replaced existing session for peer");
             }
             if let Some(backlog) = backlog {
-                c.set_backlog_probe(peer_key, &tx_watch, backlog);
+                if let Some(tx_ref) = tx_weak.upgrade() {
+                    c.set_backlog_probe(peer_key, &tx_ref, backlog);
+                }
             }
             // Per-session lifecycle lines stay at debug, for a floodfill churns through
             // thousands of sessions each hour (about 34 per minute in live37) and the
             // info-level pair once dominated the log.
             tracing::debug!(peer=?peer_key, "session registered");
-            // The receiver is dropped when the session's I/O task ends and the connection
-            // dies; deregistration proceeds only if this sender is still the registered
-            // one, so a stale watcher can never remove a replacement session.
-            tx_watch.closed().await;
-            c.remove_session_if(&peer_key, &tx_watch).await;
-            tracing::debug!(peer=?peer_key, "session removed (connection closed)");
         });
     }
 }
@@ -630,6 +629,21 @@ impl TransportHooks for Hooks {
         backlog: std::sync::Arc<i2p_transport_ntcp2::SessionBacklog>,
     ) {
         self.register_ntcp2_session(peer_key, tx, Some(backlog));
+    }
+
+    fn owns_session_sender(&self) -> bool {
+        true
+    }
+
+    fn on_session_closed(&self, peer_key: [u8; 32], tx_weak: mpsc::WeakSender<I2npOutbound>) {
+        let Some(tx) = tx_weak.upgrade() else {
+            return;
+        };
+        let c = self.ctx.clone();
+        tokio::spawn(async move {
+            c.remove_session_if(&peer_key, &tx).await;
+            tracing::debug!(peer=?peer_key, "session removed (connection closed)");
+        });
     }
 
     /// Returns our serialized RouterInfo for the NTCP2 RouterInfo frame: the
@@ -801,9 +815,7 @@ impl TransportHooks for Hooks {
         // synchronous because it touches two atomics and never awaits.
         let size = msg.payload.len() + 16;
         self.ctx.bandwidth().note_in(size);
-        self.ctx
-            .profiles()
-            .record_bytes_received_try(&peer_key, size as u64);
+        self.ctx.note_session_activity(&peer_key, 1, size as u64);
         // The rule records that inbound dispatch runs through a fixed set of worker
         // lanes rather than a `tokio::spawn` per message, for the old form set no
         // bound on in-flight handlers -- a burst of tunnel cells could spawn
@@ -865,7 +877,7 @@ impl TransportHooks for Hooks {
 /// at four.
 const INBOUND_DATA_LANES_MIN: usize = 4;
 const INBOUND_DATA_LANES_MAX: usize = 32;
-const INBOUND_DATA_LANE_DEPTH: usize = 128;
+const INBOUND_DATA_LANE_DEPTH: usize = 512;
 /// The control-plane lanes carry router-level NetDB, tunnel-build, garlic, and
 /// status handlers. Since the pools are separate, a slow control handler can no
 /// longer delay or drop the same peer's tunnel cells; their number scales with CPU
@@ -2028,13 +2040,13 @@ async fn handle_database_lookup(
             return;
         }
         let own_hash = *ctx.identity().ident_hash();
-        // A single read-lock scan suffices, left unsorted because `find_closest`
-        // does not require ordered input.
-        let candidates: Vec<[u8; 32]> = netdb.exploratory_candidates(&own_hash, &excluded).await;
         // Exploratory candidates are ranked by the daily routing key rather than the
-        // raw key, so selection shifts predictably over each day.
+        // raw key, so selection shifts predictably over each day. Bounded top-k runs
+        // directly over the NetDB index without allocating a full-table key Vec.
         let dht_key = i2p_netdb::floodfill::daily_routing_key(&dl.key);
-        let peers = i2p_netdb::floodfill::find_closest(&dht_key, &candidates, 16);
+        let peers = netdb
+            .closest_non_floodfill(&dht_key, 16, &own_hash, &excluded)
+            .await;
         let dsr = DatabaseSearchReply {
             key: dl.key,
             peers,
@@ -2437,7 +2449,7 @@ pub(crate) async fn request_router_info_from(
         .encode(),
     };
     let sent = ctx
-        .send_i2np(peer_key, I2npOutbound::Auto(lookup))
+        .send_i2np_best_effort(peer_key, I2npOutbound::Auto(lookup))
         .await
         .is_ok();
     if sent {
@@ -2859,6 +2871,9 @@ async fn handle_database_store_with_flood(
                 }
                 if inserted {
                     stats.ri_stored.fetch_add(1, Ordering::Relaxed);
+                    // Fresh RouterInfo may carry new dialable addresses; clear
+                    // any soft `no_candidate` / `BudgetCancelled` transit backoff.
+                    ctx.clear_dial_soft_backoff(&ds.key);
                     // The requested RouterInfo has arrived, so the outstanding request is
                     // completed.
                     ctx.complete_router_request(&ds.key);
@@ -3166,7 +3181,8 @@ async fn handle_tunnel_build_with_origin(
         ctx.config().max_transit_tunnels,
         forward_items,
         FORWARD_QUEUE_MAX_TOTAL,
-    );
+    )
+    .max(u32::from(ctx.session_pool_congestion_pct()));
     let congestion = congestion_rejects(level, rand::random::<u32>());
     tracing::debug!(
         target: "ntcp2::wire",
@@ -3312,24 +3328,46 @@ async fn handle_tunnel_build_with_origin(
                 }
             }
         }
-        // Before registration the relay must have a path, either a live session to
-        // the next hop or reply route now, or room in both the forward queue and
-        // the isolated transit dial queue. The old code registered first and let
-        // the inline send fail immediately after, leaving a 120-second zombie
-        // tunnel in `ShardedTransit`.
+        // Before registration the relay must have a path: either a live session to
+        // the next hop or reply route now, or a reachable peer with room in both
+        // the forward queue and the isolated transit dial queue. Registering first
+        // for an unreachable next hop would leave a 10-minute ghost tunnel holding
+        // its Proposal 168 bandwidth reservation (`m`).
+        let mut skip_unreachable_relay = false;
         if ret == BUILD_RET_SUCCESS && clear.next_ident != own_hash {
             match next_peer_pk {
                 Some(dest) => {
-                    if !ctx.has_session(&dest).await
-                        && (!tunnels.forward_can_accept(&dest, tunnel_build_relay_probe_bytes(num))
-                            || !ctx.transit_pending_has_capacity(&dest))
-                    {
-                        tracing::debug!(
-                            peer=?peer_key,
-                            hop_index = i,
-                            "TunnelBuild: next hop unreachable (no session, no transit dial room), rejecting"
-                        );
-                        ret = BUILD_RET_REJECTED;
+                    if !ctx.has_session(&dest).await {
+                        let soft_backed_off = ctx.is_transit_dial_backed_off(&dest);
+                        let unreachable = if soft_backed_off {
+                            false
+                        } else {
+                            ctx.profiles().is_unreachable(&dest).await
+                        };
+                        // Re-check live session after awaiting the profile lock.
+                        if !ctx.has_session(&dest).await {
+                            if soft_backed_off || unreachable {
+                                tracing::debug!(
+                                    peer=?peer_key,
+                                    hop_index = i,
+                                    soft_backed_off,
+                                    unreachable,
+                                    "TunnelBuild: next hop in dial backoff (no session), rejecting before registration"
+                                );
+                                ret = BUILD_RET_REJECTED;
+                                skip_unreachable_relay = true;
+                            } else if !tunnels
+                                .forward_can_accept(&dest, tunnel_build_relay_probe_bytes(num))
+                                || !ctx.transit_pending_has_capacity(&dest)
+                            {
+                                tracing::debug!(
+                                    peer=?peer_key,
+                                    hop_index = i,
+                                    "TunnelBuild: next hop unreachable (no session, no transit dial room), rejecting"
+                                );
+                                ret = BUILD_RET_REJECTED;
+                            }
+                        }
                     }
                 }
                 None => {
@@ -3362,9 +3400,10 @@ async fn handle_tunnel_build_with_origin(
             }
         }
         let mut prop168_avail_bw: Option<u32> = None;
+        let mut registered_gen: Option<u64> = None;
         if ret == BUILD_RET_SUCCESS {
             match tunnels
-                .register_transit_with_prop168(
+                .register_transit_with_prop168_gen(
                     clear.tunnel_id,
                     if clear.is_gateway() {
                         None
@@ -3381,7 +3420,10 @@ async fn handle_tunnel_build_with_origin(
                 )
                 .await
             {
-                Ok(avail) => prop168_avail_bw = avail,
+                Ok((avail, gen)) => {
+                    prop168_avail_bw = avail;
+                    registered_gen = Some(gen);
+                }
                 Err(()) => {
                     tracing::debug!(
                         peer=?peer_key,
@@ -3466,29 +3508,30 @@ async fn handle_tunnel_build_with_origin(
                     .await;
                 return Vec::new();
             };
+            if skip_unreachable_relay {
+                return Vec::new();
+            }
             // The relay travels through the forward queue (`BuildRelay`) rather
             // than a blocking inline send on the Control lane; a missing session
-            // dials and queues in the isolated transit dial queue.
-            let outcome = tunnels.enqueue_transit_build(
-                ctx,
-                dest,
-                I2npOutbound::Forced {
-                    msg: gw,
-                    msg_id: clear.send_msg_id,
-                    exp,
-                },
-            );
+            // dials and queues in the isolated transit dial queue. An accepted
+            // tunnel binds an RAII rollback guard to `(tunnel_id, generation)` so
+            // any drop/expiry releases the tunnel and its Proposal 168 bandwidth.
+            let outbound = I2npOutbound::Forced {
+                msg: gw,
+                msg_id: clear.send_msg_id,
+                exp,
+            };
+            let outcome = if let Some(gen) = registered_gen {
+                tunnels.enqueue_transit_build_registered(ctx, dest, outbound, clear.tunnel_id, gen)
+            } else {
+                tunnels.enqueue_transit_build(ctx, dest, outbound)
+            };
             if outcome == ForwardOutcome::Full {
                 tracing::warn!(
                     peer=?peer_key,
                     tid = clear.tunnel_id,
                     "TunnelBuild: forward queue full, reply relay dropped"
                 );
-                if ret == BUILD_RET_SUCCESS {
-                    // Registration is rolled back so that no 120-second zombie
-                    // tunnel remains with its reply already gone.
-                    tunnels.remove_transit(clear.tunnel_id);
-                }
             }
             info!(peer=?peer_key, ret, "TunnelBuild: endpoint, reply sent via TunnelGateway");
         } else {
@@ -3510,26 +3553,28 @@ async fn handle_tunnel_build_with_origin(
                 request_router_info_from(ctx, peer_key, &clear.next_ident).await;
                 return Vec::new();
             };
-            // As in the endpoint branch, the relay passes through the forward
-            // queue, with the same rollback when the queue is full.
-            let outcome = tunnels.enqueue_transit_build(
-                ctx,
-                dest,
-                I2npOutbound::Forced {
-                    msg: fwd,
-                    msg_id: clear.send_msg_id,
-                    exp,
-                },
-            );
+            if skip_unreachable_relay {
+                return Vec::new();
+            }
+            // As in the endpoint branch, an accepted build binds an RAII rollback
+            // guard so any forward-queue or dial-queue loss releases the tunnel
+            // and its Proposal 168 bandwidth reservation.
+            let outbound = I2npOutbound::Forced {
+                msg: fwd,
+                msg_id: clear.send_msg_id,
+                exp,
+            };
+            let outcome = if let Some(gen) = registered_gen {
+                tunnels.enqueue_transit_build_registered(ctx, dest, outbound, clear.tunnel_id, gen)
+            } else {
+                tunnels.enqueue_transit_build(ctx, dest, outbound)
+            };
             if outcome == ForwardOutcome::Full {
                 tracing::warn!(
                     peer=?peer_key,
                     tid = clear.tunnel_id,
                     "TunnelBuild: forward queue full, build relay dropped"
                 );
-                if ret == BUILD_RET_SUCCESS {
-                    tunnels.remove_transit(clear.tunnel_id);
-                }
             }
             debug!(peer=?peer_key, ret, "TunnelBuild: forwarded to next hop");
         }
@@ -3658,7 +3703,8 @@ async fn handle_short_tunnel_build_with_origin(
         ctx.config().max_transit_tunnels,
         forward_items,
         FORWARD_QUEUE_MAX_TOTAL,
-    );
+    )
+    .max(u32::from(ctx.session_pool_congestion_pct()));
     let congestion = congestion_rejects(level, rand::random::<u32>());
     tracing::debug!(
         target: "ntcp2::wire",
@@ -3807,21 +3853,42 @@ async fn handle_short_tunnel_build_with_origin(
         // The same pre-registration reachability gate as in the long handler
         // applies here. Without a live session and with no room in the forward
         // queue and isolated transit dial queue, the relay would be dropped right
-        // after registration, leaving a 120-second zombie tunnel.
+        // after registration, leaving a ghost tunnel holding Proposal 168 bandwidth.
+        let mut skip_unreachable_relay = false;
         if ret == BUILD_RET_SUCCESS && clear.next_ident != own_hash {
             match next_peer_pk {
                 Some(dest) => {
-                    if !ctx.has_session(&dest).await
-                        && (!tunnels
-                            .forward_can_accept(&dest, short_build_relay_probe_bytes(records.len()))
-                            || !ctx.transit_pending_has_capacity(&dest))
-                    {
-                        tracing::debug!(
-                            peer=?peer_key,
-                            hop_index = i,
-                            "ShortTunnelBuild: next hop unreachable (no session, no transit dial room), rejecting"
-                        );
-                        ret = BUILD_RET_REJECTED;
+                    if !ctx.has_session(&dest).await {
+                        let soft_backed_off = ctx.is_transit_dial_backed_off(&dest);
+                        let unreachable = if soft_backed_off {
+                            false
+                        } else {
+                            ctx.profiles().is_unreachable(&dest).await
+                        };
+                        if !ctx.has_session(&dest).await {
+                            if soft_backed_off || unreachable {
+                                tracing::debug!(
+                                    peer=?peer_key,
+                                    hop_index = i,
+                                    soft_backed_off,
+                                    unreachable,
+                                    "ShortTunnelBuild: next hop in dial backoff (no session), rejecting before registration"
+                                );
+                                ret = BUILD_RET_REJECTED;
+                                skip_unreachable_relay = true;
+                            } else if !tunnels.forward_can_accept(
+                                &dest,
+                                short_build_relay_probe_bytes(records.len()),
+                            ) || !ctx.transit_pending_has_capacity(&dest)
+                            {
+                                tracing::debug!(
+                                    peer=?peer_key,
+                                    hop_index = i,
+                                    "ShortTunnelBuild: next hop unreachable (no session, no transit dial room), rejecting"
+                                );
+                                ret = BUILD_RET_REJECTED;
+                            }
+                        }
                     }
                 }
                 None => {
@@ -3851,9 +3918,10 @@ async fn handle_short_tunnel_build_with_origin(
             }
         }
         let mut prop168_avail_bw: Option<u32> = None;
+        let mut registered_gen: Option<u64> = None;
         if ret == BUILD_RET_SUCCESS {
             match tunnels
-                .register_transit_with_prop168(
+                .register_transit_with_prop168_gen(
                     clear.tunnel_id,
                     if clear.is_gateway() {
                         None
@@ -3870,7 +3938,10 @@ async fn handle_short_tunnel_build_with_origin(
                 )
                 .await
             {
-                Ok(avail) => prop168_avail_bw = avail,
+                Ok((avail, gen)) => {
+                    prop168_avail_bw = avail;
+                    registered_gen = Some(gen);
+                }
                 Err(()) => {
                     tracing::debug!(
                         peer=?peer_key,
@@ -3972,27 +4043,28 @@ async fn handle_short_tunnel_build_with_origin(
                     .await;
                 return Vec::new();
             };
+            if skip_unreachable_relay {
+                return Vec::new();
+            }
             // The garlic reply is relayed through the forward queue; a missing
-            // session dials and queues in the isolated transit dial queue, and a
-            // full queue rolls the registration back.
-            let outcome = tunnels.enqueue_transit_build(
-                ctx,
-                dest,
-                I2npOutbound::Forced {
-                    msg: gw,
-                    msg_id: clear.send_msg_id,
-                    exp,
-                },
-            );
+            // session dials and queues in the isolated transit dial queue. An
+            // accepted tunnel binds an RAII rollback guard to `(tunnel_id, generation)`.
+            let outbound = I2npOutbound::Forced {
+                msg: gw,
+                msg_id: clear.send_msg_id,
+                exp,
+            };
+            let outcome = if let Some(gen) = registered_gen {
+                tunnels.enqueue_transit_build_registered(ctx, dest, outbound, clear.tunnel_id, gen)
+            } else {
+                tunnels.enqueue_transit_build(ctx, dest, outbound)
+            };
             if outcome == ForwardOutcome::Full {
                 tracing::warn!(
                     peer=?peer_key,
                     tid = clear.tunnel_id,
                     "ShortTunnelBuild: forward queue full, reply relay dropped"
                 );
-                if ret == BUILD_RET_SUCCESS {
-                    tunnels.remove_transit(clear.tunnel_id);
-                }
             }
             debug!(peer=?peer_key, ret, "ShortTunnelBuild: endpoint, garlic reply sent");
         } else {
@@ -4011,26 +4083,28 @@ async fn handle_short_tunnel_build_with_origin(
                 request_router_info_from(ctx, peer_key, &clear.next_ident).await;
                 return Vec::new();
             };
-            // As in the endpoint branch, the relay uses the forward queue and rolls
-            // the registration back if the queue is full.
-            let outcome = tunnels.enqueue_transit_build(
-                ctx,
-                dest,
-                I2npOutbound::Forced {
-                    msg: fwd,
-                    msg_id: clear.send_msg_id,
-                    exp,
-                },
-            );
+            if skip_unreachable_relay {
+                return Vec::new();
+            }
+            // As in the endpoint branch, an accepted build binds an RAII rollback
+            // guard so any forward-queue or dial-queue loss releases the tunnel
+            // and its Proposal 168 bandwidth reservation.
+            let outbound = I2npOutbound::Forced {
+                msg: fwd,
+                msg_id: clear.send_msg_id,
+                exp,
+            };
+            let outcome = if let Some(gen) = registered_gen {
+                tunnels.enqueue_transit_build_registered(ctx, dest, outbound, clear.tunnel_id, gen)
+            } else {
+                tunnels.enqueue_transit_build(ctx, dest, outbound)
+            };
             if outcome == ForwardOutcome::Full {
                 tracing::warn!(
                     peer=?peer_key,
                     tid = clear.tunnel_id,
                     "ShortTunnelBuild: forward queue full, build relay dropped"
                 );
-                if ret == BUILD_RET_SUCCESS {
-                    tunnels.remove_transit(clear.tunnel_id);
-                }
             }
             debug!(peer=?peer_key, ret, "ShortTunnelBuild: forwarded to next hop");
         }

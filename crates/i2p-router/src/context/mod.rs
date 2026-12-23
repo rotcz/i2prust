@@ -165,6 +165,10 @@ pub trait BacklogProbe: Send + Sync {
     fn drained_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
         None
     }
+
+    /// Requests a single transport-level keepalive (used for idle NTCP2 sessions
+    /// carrying active tunnels so they do not drop at the 120 s idle cliff).
+    fn request_keepalive(&self) {}
 }
 
 impl BacklogProbe for i2p_transport_ssu2::transport::SendBacklog {
@@ -180,6 +184,10 @@ impl BacklogProbe for i2p_transport_ntcp2::SessionBacklog {
 
     fn drained_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
         Some(i2p_transport_ntcp2::SessionBacklog::drained_notify(self))
+    }
+
+    fn request_keepalive(&self) {
+        i2p_transport_ntcp2::SessionBacklog::request_keepalive(self);
     }
 }
 
@@ -212,16 +220,111 @@ impl TransitGate {
     }
 }
 
+/// Lock-free per-session activity counters embedded in [`SessionRoute`],
+/// updated with relaxed atomics on outbound hand-offs, inbound frames, and
+/// backlog drops so neither the hot packet path nor the unified session reaper
+/// contends on `PeerProfiles::inner`. Deltas are harvested in one batch per
+/// reaper tick via [`RouterContext::drain_session_traffic_deltas`].
+struct SessionActivity {
+    created_secs: u64,
+    last_active_secs: AtomicU64,
+    msg_count: AtomicU64,
+    bytes_sent: AtomicU64,
+    bytes_received: AtomicU64,
+    backlogged_drops: AtomicU64,
+    synced_sent: AtomicU64,
+    synced_received: AtomicU64,
+    synced_backlogged: AtomicU64,
+    last_sync_secs: AtomicU64,
+}
+
+impl SessionActivity {
+    fn new(now_secs: u64) -> Self {
+        Self {
+            created_secs: now_secs,
+            last_active_secs: AtomicU64::new(now_secs),
+            msg_count: AtomicU64::new(0),
+            bytes_sent: AtomicU64::new(0),
+            bytes_received: AtomicU64::new(0),
+            backlogged_drops: AtomicU64::new(0),
+            synced_sent: AtomicU64::new(0),
+            synced_received: AtomicU64::new(0),
+            synced_backlogged: AtomicU64::new(0),
+            last_sync_secs: AtomicU64::new(now_secs),
+        }
+    }
+
+    #[inline]
+    fn touch_now(&self) {
+        let now = now_ms() / 1000;
+        if self.last_active_secs.load(Ordering::Relaxed) != now {
+            self.last_active_secs.store(now, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn note_sent(&self, msgs: u64, bytes: u64) {
+        self.msg_count.fetch_add(msgs, Ordering::Relaxed);
+        self.bytes_sent.fetch_add(bytes, Ordering::Relaxed);
+        self.touch_now();
+    }
+
+    #[inline]
+    fn note_received(&self, msgs: u64, bytes: u64) {
+        self.msg_count.fetch_add(msgs, Ordering::Relaxed);
+        self.bytes_received.fetch_add(bytes, Ordering::Relaxed);
+        self.touch_now();
+    }
+
+    #[inline]
+    fn note_backlogged(&self) {
+        self.backlogged_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn bytes_total(&self) -> u64 {
+        self.bytes_sent
+            .load(Ordering::Relaxed)
+            .saturating_add(self.bytes_received.load(Ordering::Relaxed))
+    }
+
+    fn drain_delta(&self, peer: [u8; 32], now_secs: u64) -> Option<crate::profiles::SessionTrafficDelta> {
+        let cur_sent = self.bytes_sent.load(Ordering::Relaxed);
+        let cur_recv = self.bytes_received.load(Ordering::Relaxed);
+        let cur_bl = self.backlogged_drops.load(Ordering::Relaxed);
+        let prev_sent = self.synced_sent.swap(cur_sent, Ordering::Relaxed);
+        let prev_recv = self.synced_received.swap(cur_recv, Ordering::Relaxed);
+        let prev_bl = self.synced_backlogged.swap(cur_bl, Ordering::Relaxed);
+        let sent_bytes = cur_sent.saturating_sub(prev_sent);
+        let received_bytes = cur_recv.saturating_sub(prev_recv);
+        let backlogged_drops = cur_bl.saturating_sub(prev_bl).min(u32::MAX as u64) as u32;
+        if sent_bytes == 0 && received_bytes == 0 && backlogged_drops == 0 {
+            return None;
+        }
+        let prev_sync = self.last_sync_secs.swap(now_secs, Ordering::Relaxed);
+        let elapsed_secs = now_secs.saturating_sub(prev_sync).max(1);
+        Some(crate::profiles::SessionTrafficDelta {
+            peer,
+            sent_bytes,
+            received_bytes,
+            elapsed_secs,
+            backlogged_drops,
+        })
+    }
+}
+
 /// Everything the send path needs to know about one live session in one place: the
-/// sender, the transport's backlog probe and the per-session transit reservation
-/// gate. The old layout kept the three in three separate maps, so a transit send
-/// took `sessions.lock().await` and then `transit_gates.lock()`, and
-/// `is_backlogged` took `sessions` and then `backlog_probes`. One short `RwLock`
-/// read now serves both callers, and the guard is never held across an `.await`.
+/// sender, the transport's backlog probe, the per-session transit reservation
+/// gate, and lock-free activity counters. The old layout kept the three in three
+/// separate maps, so a transit send took `sessions.lock().await` and then
+/// `transit_gates.lock()`, and `is_backlogged` took `sessions` and then
+/// `backlog_probes`. One short `RwLock` read now serves both callers, and the
+/// guard is never held across an `.await`.
 struct SessionRoute {
     tx: SessionSink,
     probe: Option<Arc<dyn BacklogProbe>>,
     gate: Arc<TransitGate>,
+    activity: Arc<SessionActivity>,
 }
 
 /// All live session routes, keyed by the peer's public key.
@@ -333,15 +436,97 @@ pub fn set_transit_diagnostics_enabled(enabled: bool) {
     i2p_metrics::diag::set_enabled(i2p_metrics::DiagGroup::Transit, enabled);
 }
 
+/// Probe returning `(outbound_half_open_count, effective_half_open_limit)` from SSU2.
+pub type Ssu2HalfOpenProbe = Arc<dyn Fn() -> (usize, usize) + Send + Sync>;
+
 /// Messages waiting for a session that does not exist yet, keyed by the
 /// peer's public key as `(expires_at_ms, message)`.
 type PendingSends = StdMutex<HashMap<[u8; 32], Vec<(u64, I2npOutbound)>>>;
+
+/// RAII rollback guard attached to an accepted transit `BuildRelay`.
+///
+/// Disarmed once the relay is handed to a transport session channel (`Ok(())`).
+/// If the relay expires, is evicted, or is refused anywhere in `ForwardQueue`,
+/// `pending_transit_sends`, or `flush_pending`, dropping the armed guard rolls
+/// back the registered transit `(tunnel_id, generation)` and immediately frees
+/// its Proposal 168 reserved bandwidth (`m`).
+pub struct TransitRollback {
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl TransitRollback {
+    pub fn new(f: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Self {
+            on_drop: Some(Box::new(f)),
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.on_drop = None;
+    }
+}
+
+impl Drop for TransitRollback {
+    fn drop(&mut self) {
+        if let Some(f) = self.on_drop.take() {
+            f();
+        }
+    }
+}
+
+type PendingTransitEntry = (u64, I2npOutbound, Option<TransitRollback>);
+type PendingTransitSends = StdMutex<HashMap<[u8; 32], Vec<PendingTransitEntry>>>;
+
+pub use crate::dial_controller::{
+    DialBudget, DialClass, DialControllerStateSnapshot, DialDemandHub, DialEnd, DialPolicyConfig,
+    DialRequest, DialTaskReport, DialTransport, PendingDeadlineBounds, SubmitOutcome,
+    TransitQueueMode,
+};
+
+/// Result of attempting to insert a transit message into the isolated transit dial queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitQueueInsert {
+    Queued,
+    RefusedExpired,
+    RefusedPerPeerCap,
+}
+
+/// Soft transit dial backoff entry kept separate from `PeerProfiles`:
+/// tracks repeated short-budget cancellations (`BudgetCancelled`) and peers
+/// with no locally dialable address (`Skipped` / `plan.is_empty()`), so
+/// blackholed or IPv6-only peers do not burn 2-second transit dial cycles
+/// endlessly without falsely penalizing `PeerProfiles::connect_failures` or
+/// blocking 30-second `Local` dials.
+#[derive(Debug, Clone, Copy, Default)]
+struct SoftBackoffEntry {
+    budget_cancel_streak: u8,
+    last_cancel_ms: u64,
+    backoff_until_ms: u64,
+}
+
+const DIAL_SOFT_BACKOFF_CAP: usize = 4096;
+const BUDGET_CANCEL_STREAK_THRESHOLD: u8 = 3;
+const BUDGET_CANCEL_STREAK_WINDOW_MS: u64 = 120_000;
+const BUDGET_CANCEL_BACKOFF_MS: u64 = 90_000;
+const NO_CANDIDATE_BACKOFF_MS: u64 = 180_000;
+
+/// Sink for dial-on-demand requests: production uses a bounded coalescing
+/// [`DialDemandHub`], while unit tests may still install a raw channel.
+enum ConnectSink {
+    Hub(Arc<DialDemandHub>),
+    Channel(mpsc::UnboundedSender<DialRequest>),
+}
 
 /// Aggregate lifecycle counters for the isolated transit dial-on-demand queue
 /// (`pending_transit_sends`). The snapshot holds totals only, never peer
 /// hashes or identifiers.
 #[derive(Default)]
 struct TransitPendingStats {
+    /// Category 4: total transit messages needing a session counted *before*
+    /// `is_unreachable` pre-filtering (common A/B denominator).
+    demand_total: AtomicU64,
+    /// Category 3: messages currently popped for flush and awaiting limiter/send.
+    in_flush: AtomicUsize,
     queued: AtomicU64,
     refused_expired: AtomicU64,
     refused_per_peer_cap: AtomicU64,
@@ -356,6 +541,7 @@ struct TransitPendingStats {
     flushed_requeued: AtomicU64,
     flushed_requeue_dropped: AtomicU64,
     flushed_closed_dropped: AtomicU64,
+    build_rollbacks: AtomicU64,
 }
 
 /// A point-in-time snapshot of the isolated transit dial-on-demand queue.
@@ -363,6 +549,8 @@ struct TransitPendingStats {
 pub struct TransitPendingSnapshot {
     pub pending_peers: usize,
     pub pending_messages: usize,
+    pub in_flush: usize,
+    pub demand_total: u64,
     pub queued: u64,
     pub refused_expired: u64,
     pub refused_per_peer_cap: u64,
@@ -377,6 +565,7 @@ pub struct TransitPendingSnapshot {
     pub flushed_requeued: u64,
     pub flushed_requeue_dropped: u64,
     pub flushed_closed_dropped: u64,
+    pub build_rollbacks: u64,
 }
 
 /// On-demand diagnostics for the session dial-on-demand dispatcher, updated
@@ -389,14 +578,36 @@ struct DialDispatcherStats {
     skipped_has_session: AtomicU64,
     skipped_in_flight: AtomicU64,
     skipped_unreachable: AtomicU64,
+    skipped_soft_backoff: AtomicU64,
+    skipped_already_connected: AtomicU64,
+    skipped_no_candidate: AtomicU64,
     deferred_no_slot: AtomicU64,
+    local_waited_in_flight: AtomicU64,
+    dropped_expired_before_dial: AtomicU64,
+    dropped_low_slack: AtomicU64,
     dial_started: AtomicU64,
     dial_succeeded: AtomicU64,
     dial_failed: AtomicU64,
     dial_timeout: AtomicU64,
+    dial_budget_cancelled: AtomicU64,
+    dial_half_open_limited: AtomicU64,
+    half_open_hits: AtomicU64,
+    dial_ok_rtt_count: AtomicU64,
+    dial_ok_rtt_total_ms: AtomicU64,
+    mode_switches_lifo: AtomicU64,
+    concurrency_inc: AtomicU64,
+    concurrency_dec: AtomicU64,
+    fallback_ntcp2_to_ssu2_ok: AtomicU64,
+    fallback_ssu2_to_ntcp2_ok: AtomicU64,
     demand_wait_count: AtomicU64,
     demand_wait_total_ms: AtomicU64,
     demand_wait_max_ms: AtomicU64,
+    demand_wait_local_count: AtomicU64,
+    demand_wait_local_total_ms: AtomicU64,
+    demand_wait_local_max_ms: AtomicU64,
+    demand_wait_transit_count: AtomicU64,
+    demand_wait_transit_total_ms: AtomicU64,
+    demand_wait_transit_max_ms: AtomicU64,
     dial_connect_count: AtomicU64,
     dial_connect_total_ms: AtomicU64,
     dial_connect_max_ms: AtomicU64,
@@ -413,17 +624,62 @@ pub struct DialDispatcherSnapshot {
     pub skipped_has_session: u64,
     pub skipped_in_flight: u64,
     pub skipped_unreachable: u64,
+    pub skipped_soft_backoff: u64,
+    pub skipped_already_connected: u64,
+    pub skipped_no_candidate: u64,
     pub deferred_no_slot: u64,
+    pub local_waited_in_flight: u64,
+    pub dropped_expired_before_dial: u64,
+    pub dropped_low_slack: u64,
     pub dial_started: u64,
     pub dial_succeeded: u64,
     pub dial_failed: u64,
     pub dial_timeout: u64,
+    pub dial_budget_cancelled: u64,
+    pub dial_half_open_limited: u64,
+    pub half_open_hits: u64,
+    pub dial_ok_rtt_count: u64,
+    pub dial_ok_rtt_mean_ms: u64,
+    pub mode_switches_lifo: u64,
+    pub concurrency_inc: u64,
+    pub concurrency_dec: u64,
+    pub fallback_ntcp2_to_ssu2_ok: u64,
+    pub fallback_ssu2_to_ntcp2_ok: u64,
     pub demand_wait_count: u64,
     pub demand_wait_mean_ms: u64,
     pub demand_wait_max_ms: u64,
+    pub demand_wait_local_count: u64,
+    pub demand_wait_local_mean_ms: u64,
+    pub demand_wait_local_max_ms: u64,
+    pub demand_wait_transit_count: u64,
+    pub demand_wait_transit_mean_ms: u64,
+    pub demand_wait_transit_max_ms: u64,
     pub dial_connect_count: u64,
     pub dial_connect_mean_ms: u64,
     pub dial_connect_max_ms: u64,
+}
+
+/// Category 3 live pull-state snapshot for `GET /api/diagnostics?include_state=dial_dispatcher`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DialDispatcherStateSnapshot {
+    pub target_concurrency: usize,
+    pub active_dials: usize,
+    pub active_ssu2_dials: usize,
+    pub ssu2_quota_limit: usize,
+    pub transit_queue_mode: &'static str,
+    pub pending_demand_local: usize,
+    pub pending_demand_transit: usize,
+    pub pending_demand_warmup: usize,
+    pub pending_demand_unique_peers: usize,
+    pub pending_local_peers: usize,
+    pub pending_local_messages: usize,
+    pub pending_local_live_messages: usize,
+    pub pending_transit_peers: usize,
+    pub pending_transit_messages: usize,
+    pub pending_transit_live_messages: usize,
+    pub transit_in_flush: usize,
+    pub ssu2_outbound_half_open: Option<usize>,
+    pub ssu2_half_open_limit: Option<usize>,
 }
 
 /// One paced `DatabaseLookup` for a router hash, named either by a
@@ -495,7 +751,12 @@ pub const MAX_TRANSIT_PENDING_PEERS: usize = 128;
 /// bounded mpsc channels of 64 or 128 slots. A stalled pump must never pin
 /// the sender forever (live65: holding the session-map lock across this wait
 /// deadlocked the whole outbound path -- see `send_i2np`).
+/// Bounded wait when reserving a session sink slot for a regular outbound send.
 pub const SESSION_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Shorter bounded wait for best-effort control-plane replies (NetDB lookup
+/// responses, DSRs, DeliveryStatus acks, next-hop RI requests) so a stalled
+/// peer cannot head-of-line block an inbound Control-lane worker for 10 s.
+pub const CONTROL_REPLY_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Outbound call-rate probe (live18 post-mortem): under normal load
 /// `send_i2np` runs at well under 100 calls per second, but the
@@ -999,16 +1260,33 @@ struct Inner {
     /// the peer's public key as `(expires_at_ms, message)`. `register_session`
     /// flushes them when a session appears.
     pending_sends: PendingSends,
+    /// Lock-mirrored counts for `pending_sends` so Category 2 `/api/status`
+    /// never locks or walks the map.
+    pending_local_peers: AtomicUsize,
+    pending_local_messages: AtomicUsize,
     /// Forwarded transit messages, such as relayed build requests and replies or
     /// OBEP endpoint deliveries, waiting for a dialed session. They are kept apart
     /// from `pending_sends` on purpose: a transit message may never occupy a slot
     /// of the local dial queue, and its TTL is far shorter.
-    pending_transit_sends: PendingSends,
+    pending_transit_sends: PendingTransitSends,
+    /// Lock-mirrored counts for `pending_transit_sends`.
+    pending_transit_peers: AtomicUsize,
+    pending_transit_messages: AtomicUsize,
     transit_pending_stats: TransitPendingStats,
     dial_dispatcher_stats: DialDispatcherStats,
-    /// Sink for dial requests: the session establisher listens on the matching
-    /// receiver and dials the peer immediately.
-    connect_req: StdMutex<Option<mpsc::UnboundedSender<[u8; 32]>>>,
+    /// Bounded soft backoff table for repeated transit `BudgetCancelled` and
+    /// `no_candidate` peers, cleared immediately on session registration or
+    /// fresh RouterInfo. Never blocks `Local` dials and never touches `PeerProfiles`.
+    dial_soft_backoff: StdMutex<HashMap<[u8; 32], SoftBackoffEntry>>,
+    /// Congestion feedback (`0..=95`) published by the unified session reaper
+    /// when the protected working set approaches `session_max` or host resources
+    /// tighten, throttling new transit builds instead of killing live tunnels.
+    session_pool_congestion_pct: std::sync::atomic::AtomicU8,
+    /// Sink for dial requests: production installs a bounded coalescing
+    /// [`DialDemandHub`], while unit tests may install a raw channel.
+    connect_req: StdMutex<Option<ConnectSink>>,
+    /// Optional live probe returning `(outbound_half_open, effective_limit)` from SSU2.
+    ssu2_half_open_probe: StdMutex<Option<Ssu2HalfOpenProbe>>,
     /// The queue of paced discovered-router requests.
     discovered: StdMutex<DiscoveredPacer>,
 
@@ -1328,10 +1606,17 @@ impl RouterContext {
                 }),
                 dedup_hasher: std::collections::hash_map::RandomState::new(),
                 pending_sends: StdMutex::new(HashMap::new()),
+                pending_local_peers: AtomicUsize::new(0),
+                pending_local_messages: AtomicUsize::new(0),
                 pending_transit_sends: StdMutex::new(HashMap::new()),
+                pending_transit_peers: AtomicUsize::new(0),
+                pending_transit_messages: AtomicUsize::new(0),
                 transit_pending_stats: TransitPendingStats::default(),
                 dial_dispatcher_stats: DialDispatcherStats::default(),
+                dial_soft_backoff: StdMutex::new(HashMap::new()),
+                session_pool_congestion_pct: std::sync::atomic::AtomicU8::new(0),
                 connect_req: StdMutex::new(None),
+                ssu2_half_open_probe: StdMutex::new(None),
                 discovered: StdMutex::new(DiscoveredPacer::default()),
                 identity,
                 keys,
@@ -3212,6 +3497,14 @@ impl RouterContext {
             } else {
                 Arc::new(TransitGate::new())
             };
+            let activity = if same {
+                routes
+                    .get(&peer)
+                    .map(|route| Arc::clone(&route.activity))
+                    .unwrap_or_else(|| Arc::new(SessionActivity::new(now_ms() / 1000)))
+            } else {
+                Arc::new(SessionActivity::new(now_ms() / 1000))
+            };
             routes
                 .insert(
                     peer,
@@ -3219,11 +3512,19 @@ impl RouterContext {
                         tx: tx.clone(),
                         probe,
                         gate,
+                        activity,
                     },
                 )
                 .map(|route| route.tx)
         };
-        let pending = self.take_pending_sends_with_deadlines(&peer);
+        // Any live session (inbound or outbound) proves the peer is reachable
+        // right now, clearing any soft transit dial backoff immediately.
+        self.clear_dial_soft_backoff(&peer);
+        let pending: Vec<PendingTransitEntry> = self
+            .take_pending_sends_with_deadlines(&peer)
+            .into_iter()
+            .map(|(dl, msg)| (dl, msg, None))
+            .collect();
         let transit_pending = self.take_pending_transit_sends_with_deadlines(&peer);
         let queued = pending.len();
         let flushed = self
@@ -3233,7 +3534,7 @@ impl RouterContext {
                 pending,
                 false,
                 queued_class_of,
-                |p, m, deadline| self.queue_i2np_with_deadline(p, m, deadline),
+                |p, m, deadline, _| self.queue_i2np_with_deadline(p, m, deadline),
             )
             .await;
         // The transit dial queue flushes strictly under `SendClass::Transit`: a
@@ -3247,7 +3548,7 @@ impl RouterContext {
                 transit_pending,
                 true,
                 |_| SendClass::Transit,
-                |p, m, deadline| self.queue_transit_i2np_requeue(p, m, deadline),
+                |p, m, deadline, rb| self.queue_transit_i2np_requeue(p, m, deadline, rb),
             )
             .await;
         if queued > 0 {
@@ -3278,14 +3579,60 @@ impl RouterContext {
         &self,
         peer: &[u8; 32],
         tx: &mpsc::Sender<I2npOutbound>,
-        pending: Vec<(u64, I2npOutbound)>,
+        pending: Vec<PendingTransitEntry>,
         track_transit_diag: bool,
         class_of: impl Fn(&I2npOutbound) -> SendClass,
-        requeue: impl Fn([u8; 32], I2npOutbound, u64) -> bool,
+        requeue: impl Fn([u8; 32], I2npOutbound, u64, Option<TransitRollback>) -> bool,
     ) -> usize {
+        struct InFlushGuard<'a> {
+            counter: Option<&'a AtomicUsize>,
+            remaining: usize,
+        }
+        impl<'a> InFlushGuard<'a> {
+            fn new(counter: Option<&'a AtomicUsize>, count: usize) -> Self {
+                if let Some(c) = counter {
+                    if count > 0 {
+                        c.fetch_add(count, Ordering::Relaxed);
+                    }
+                }
+                Self {
+                    counter,
+                    remaining: count,
+                }
+            }
+            fn dec(&mut self, n: usize) {
+                let d = n.min(self.remaining);
+                self.remaining -= d;
+                if let Some(c) = self.counter {
+                    if d > 0 {
+                        let _ = c.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                            Some(cur.saturating_sub(d))
+                        });
+                    }
+                }
+            }
+        }
+        impl Drop for InFlushGuard<'_> {
+            fn drop(&mut self) {
+                if self.remaining > 0 {
+                    let d = self.remaining;
+                    self.remaining = 0;
+                    if let Some(c) = self.counter {
+                        let _ = c.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                            Some(cur.saturating_sub(d))
+                        });
+                    }
+                }
+            }
+        }
+
         let mut flushed = 0usize;
         let total = pending.len();
-        for (idx, (deadline_ms, msg)) in pending.into_iter().enumerate() {
+        let mut in_flush_guard = InFlushGuard::new(
+            track_transit_diag.then_some(&self.inner.transit_pending_stats.in_flush),
+            total,
+        );
+        for (idx, (deadline_ms, msg, mut rollback)) in pending.into_iter().enumerate() {
             FLUSH_STORM.tick("register_session_flush");
             let now = now_ms();
             if now >= deadline_ms {
@@ -3295,6 +3642,7 @@ impl RouterContext {
                         .flushed_expired_before_limiter
                         .fetch_add(1, Ordering::Relaxed);
                 }
+                in_flush_guard.dec(1);
                 debug!(peer=?peer, "dial-on-demand: dropping expired queued message before pacing");
                 continue;
             }
@@ -3316,6 +3664,7 @@ impl RouterContext {
                         .flushed_expired_in_limiter
                         .fetch_add(1, Ordering::Relaxed);
                 }
+                in_flush_guard.dec(1);
                 debug!(peer=?peer, "dial-on-demand: queued message expired while waiting for limiter");
                 continue;
             };
@@ -3329,13 +3678,18 @@ impl RouterContext {
                         .flushed_expired_in_limiter
                         .fetch_add(1, Ordering::Relaxed);
                 }
+                in_flush_guard.dec(1);
                 debug!(peer=?peer, "dial-on-demand: dropping message that expired during limiter wait");
                 continue;
             }
             match tx.try_send(msg) {
                 Ok(()) => {
                     reserved.commit();
-                    self.inner.profiles.record_bytes_sent(peer, size).await;
+                    if let Some(rb) = rollback.as_mut() {
+                        rb.disarm();
+                    }
+                    in_flush_guard.dec(1);
+                    self.note_session_outbound(peer, 1, size);
                     flushed += 1;
                     if track_transit_diag && transit_diagnostics_enabled() {
                         self.inner
@@ -3346,9 +3700,10 @@ impl RouterContext {
                 }
                 Err(mpsc::error::TrySendError::Full(msg)) => {
                     reserved.release();
+                    in_flush_guard.dec(1);
                     // The session channel is full, so keep the message queued under its
                     // original deadline, never refreshing the TTL or the I2NP `exp`.
-                    if requeue(*peer, msg, deadline_ms) {
+                    if requeue(*peer, msg, deadline_ms, rollback) {
                         if track_transit_diag && transit_diagnostics_enabled() {
                             self.inner
                                 .transit_pending_stats
@@ -3367,12 +3722,13 @@ impl RouterContext {
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     reserved.release();
+                    let dropped = total - idx;
+                    in_flush_guard.dec(dropped);
                     if track_transit_diag && transit_diagnostics_enabled() {
-                        let dropped = (total - idx) as u64;
                         self.inner
                             .transit_pending_stats
                             .flushed_closed_dropped
-                            .fetch_add(dropped, Ordering::Relaxed);
+                            .fetch_add(dropped as u64, Ordering::Relaxed);
                     }
                     break;
                 }
@@ -3458,6 +3814,24 @@ impl RouterContext {
         self.send_i2np_class(peer, msg, SendClass::Local).await
     }
 
+    /// Best-effort control-plane send with a short [`CONTROL_REPLY_SEND_TIMEOUT`]
+    /// cap on session-sink reservation so a single backlogged peer cannot stall
+    /// an inbound Control-lane worker for `SESSION_SEND_TIMEOUT` (10 s).
+    pub async fn send_i2np_best_effort(&self, peer: &[u8; 32], msg: I2npOutbound) -> Result<()> {
+        match self
+            .send_i2np_owned_with_timeout(
+                peer,
+                msg,
+                SendClass::Local,
+                Some(CONTROL_REPLY_SEND_TIMEOUT),
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err((_, e)) => Err(e),
+        }
+    }
+
     /// [`Self::send_i2np`] with an explicit shaper class.
     ///
     /// The caller decides the class. The message type alone no longer promotes
@@ -3489,6 +3863,17 @@ impl RouterContext {
         msg: I2npOutbound,
         class: SendClass,
     ) -> std::result::Result<(), (I2npOutbound, anyhow::Error)> {
+        self.send_i2np_owned_with_timeout(peer, msg, class, Some(SESSION_SEND_TIMEOUT))
+            .await
+    }
+
+    async fn send_i2np_owned_with_timeout(
+        &self,
+        peer: &[u8; 32],
+        msg: I2npOutbound,
+        class: SendClass,
+        inner_timeout: Option<Duration>,
+    ) -> std::result::Result<(), (I2npOutbound, anyhow::Error)> {
         SEND_STORM.tick("send_i2np");
         let size = msg.approx_size();
         // I2NP messages are bounded at about 64 KiB; anything larger means a
@@ -3518,7 +3903,7 @@ impl RouterContext {
         // session operation, transit died within seconds, and the dial loop stalled
         // on `join_next` forever). Clone the sender and the transit gate out of one
         // route read and drop the guard first.
-        let (tx, transit_gate) = {
+        let (tx, transit_gate, activity) = {
             let routes = self.sessions_read();
             let Some(route) = routes.get(peer) else {
                 // The route is resolved before anything is charged: a message for a
@@ -3535,18 +3920,18 @@ impl RouterContext {
                     .unwrap_or_else(|| Arc::clone(&route.gate.space_freed));
                 (Arc::clone(&route.gate), notify)
             });
-            (route.tx.clone(), gate)
+            (route.tx.clone(), gate, Arc::clone(&route.activity))
         };
-        self.send_to_route(peer, tx, transit_gate, msg, size, class)
+        self.send_to_route(peer, tx, transit_gate, activity, msg, size, class, inner_timeout)
             .await
     }
 
     /// Combined backlog check, session lookup and owned send under a single
     /// `sessions_read()` lock acquisition.
     ///
-    /// `ForwardQueue::drain` uses it so that each forwarded transit cell avoids
-    /// doing `is_backlogged()`, `has_session()` and `send_i2np_owned()` as three
-    /// separate map lookups.
+    /// `ForwardQueue::drain` uses it inside its own bounded `remaining <= 2 s`
+    /// timeout, so this path skips registering a redundant inner 10 s timer on
+    /// every forwarded transit cell.
     pub async fn send_i2np_owned_if_not_backlogged(
         &self,
         peer: &[u8; 32],
@@ -3555,7 +3940,7 @@ impl RouterContext {
     ) -> std::result::Result<(), TransitSendError> {
         SEND_STORM.tick("send_i2np");
         let size = msg.approx_size();
-        let (tx, transit_gate) = {
+        let (tx, transit_gate, activity) = {
             let routes = self.sessions_read();
             let Some(route) = routes.get(peer) else {
                 return Err(TransitSendError::NoSession(msg));
@@ -3565,6 +3950,7 @@ impl RouterContext {
             let probe_hit = !channel_half
                 && route.probe.as_ref().is_some_and(|p| p.is_backlogged());
             if channel_half || probe_hit {
+                route.activity.note_backlogged();
                 let cause = if channel_half {
                     BacklogCause::ChannelHalfFull
                 } else {
@@ -3582,21 +3968,24 @@ impl RouterContext {
                     .unwrap_or_else(|| Arc::clone(&route.gate.space_freed));
                 (Arc::clone(&route.gate), notify)
             });
-            (route.tx.clone(), gate)
+            (route.tx.clone(), gate, Arc::clone(&route.activity))
         };
-        self.send_to_route(peer, tx, transit_gate, msg, size, class)
+        self.send_to_route(peer, tx, transit_gate, activity, msg, size, class, None)
             .await
             .map_err(|(m, e)| TransitSendError::Failed(m, e))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_to_route(
         &self,
         peer: &[u8; 32],
         tx: SessionSink,
         transit_gate: Option<(Arc<TransitGate>, Arc<tokio::sync::Notify>)>,
+        activity: Arc<SessionActivity>,
         msg: I2npOutbound,
         size: usize,
         class: SendClass,
+        inner_timeout: Option<Duration>,
     ) -> std::result::Result<(), (I2npOutbound, anyhow::Error)> {
         // Transit stops reserving once only the last `reserved_transit_slots` slots
         // remain, so `Local` and `Build` pass without waiting behind a transit
@@ -3616,29 +4005,39 @@ impl RouterContext {
             if reserved_slots > 0 {
                 let (gate, drain_notify) =
                     transit_gate.as_ref().expect("transit route has a gate");
-                match tokio::time::timeout(
-                    SESSION_SEND_TIMEOUT,
-                    reserve_transit_slot_gated(&tx, gate, drain_notify, reserved_slots),
-                )
-                .await
-                {
+                if let Some(limit) = inner_timeout {
+                    match tokio::time::timeout(
+                        limit,
+                        reserve_transit_slot_gated(&tx, gate, drain_notify, reserved_slots),
+                    )
+                    .await
+                    {
+                        Ok(Ok(permit)) => Ok(permit),
+                        Ok(Err(e)) => Err((false, e.to_string())),
+                        Err(_) => Err((true, String::new())),
+                    }
+                } else {
+                    reserve_transit_slot_gated(&tx, gate, drain_notify, reserved_slots)
+                        .await
+                        .map_err(|e| (false, e.to_string()))
+                }
+            } else if let Some(limit) = inner_timeout {
+                match tokio::time::timeout(limit, tx.reserve()).await {
                     Ok(Ok(permit)) => Ok(permit),
                     Ok(Err(e)) => Err((false, e.to_string())),
                     Err(_) => Err((true, String::new())),
                 }
             } else {
-                match tokio::time::timeout(SESSION_SEND_TIMEOUT, tx.reserve()).await {
-                    Ok(Ok(permit)) => Ok(permit),
-                    Ok(Err(e)) => Err((false, e.to_string())),
-                    Err(_) => Err((true, String::new())),
-                }
+                tx.reserve().await.map_err(|e| (false, e.to_string()))
             }
-        } else {
-            match tokio::time::timeout(SESSION_SEND_TIMEOUT, tx.reserve()).await {
+        } else if let Some(limit) = inner_timeout {
+            match tokio::time::timeout(limit, tx.reserve()).await {
                 Ok(Ok(permit)) => Ok(permit),
                 Ok(Err(e)) => Err((false, e.to_string())),
                 Err(_) => Err((true, String::new())),
             }
+        } else {
+            tx.reserve().await.map_err(|e| (false, e.to_string()))
         };
         let permit = match permit_result {
             Ok(permit) => permit,
@@ -3659,10 +4058,7 @@ impl RouterContext {
         let reserved = self.inner.bandwidth.reserve_out(size, class).await;
         permit.send(msg);
         reserved.commit();
-        // Non-blocking profile accounting: `send_i2np` is the per-cell choke point,
-        // and an awaiting record made every send queue behind whoever held the
-        // profile mutex. Traffic is counted on the hand-off, not on the attempt.
-        self.inner.profiles.record_bytes_sent_try(peer, size as u64);
+        activity.note_sent(1, size as u64);
         Ok(())
     }
 
@@ -3689,12 +4085,12 @@ impl RouterContext {
         }
         SEND_STORM.tick("send_i2np");
         let total_size: usize = msgs.iter().map(|m| m.approx_size()).sum();
-        let tx = {
+        let (tx, activity) = {
             let routes = self.sessions_read();
             let Some(route) = routes.get(peer) else {
                 return Err((msgs, anyhow::anyhow!("no session for peer")));
             };
-            route.tx.clone()
+            (route.tx.clone(), Arc::clone(&route.activity))
         };
         let count = msgs.len();
         if count > tx.max_capacity() {
@@ -3725,9 +4121,7 @@ impl RouterContext {
             permit.send(msg);
         }
         reserved.commit();
-        self.inner
-            .profiles
-            .record_bytes_sent_try(peer, total_size as u64);
+        activity.note_sent(count as u64, total_size as u64);
         Ok(())
     }
 
@@ -3809,6 +4203,28 @@ impl RouterContext {
         self.queue_i2np_inner(peer, msg, Some(deadline_ms))
     }
 
+    #[inline]
+    fn sync_local_pending_counts(&self, map: &HashMap<[u8; 32], Vec<(u64, I2npOutbound)>>) {
+        let msgs: usize = map.values().map(Vec::len).sum();
+        self.inner
+            .pending_local_peers
+            .store(map.len(), Ordering::Relaxed);
+        self.inner
+            .pending_local_messages
+            .store(msgs, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn sync_transit_pending_counts(&self, map: &HashMap<[u8; 32], Vec<PendingTransitEntry>>) {
+        let msgs: usize = map.values().map(Vec::len).sum();
+        self.inner
+            .pending_transit_peers
+            .store(map.len(), Ordering::Relaxed);
+        self.inner
+            .pending_transit_messages
+            .store(msgs, Ordering::Relaxed);
+    }
+
     fn queue_i2np_inner(
         &self,
         peer: [u8; 32],
@@ -3842,9 +4258,11 @@ impl RouterContext {
         let list = map.entry(peer).or_default();
         list.retain(|(expires, _)| *expires > now);
         if list.len() >= PENDING_SEND_MAX_PER_PEER {
+            self.sync_local_pending_counts(&map);
             return false;
         }
         list.push((expires, msg));
+        self.sync_local_pending_counts(&map);
         true
     }
 
@@ -3886,9 +4304,11 @@ impl RouterContext {
         let list = map.entry(peer).or_default();
         list.retain(|(expires, _)| *expires > now);
         if list.len() + dated.len() > PENDING_SEND_MAX_PER_PEER {
+            self.sync_local_pending_counts(&map);
             return false;
         }
         list.extend(dated);
+        self.sync_local_pending_counts(&map);
         true
     }
 
@@ -3901,13 +4321,16 @@ impl RouterContext {
             .pending_sends
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.remove(peer)
+        let taken = map
+            .remove(peer)
             .map(|list| {
                 list.into_iter()
                     .filter(|(expires, _)| *expires > now)
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        self.sync_local_pending_counts(&map);
+        taken
     }
 
     /// Takes the non-expired queued messages for `peer`, emptying the queue.
@@ -3918,13 +4341,45 @@ impl RouterContext {
             .collect()
     }
 
+    /// Re-checks whether a session for `peer` appeared while a local message
+    /// was being queued, closing the `NoSession` to `register_session` to queue
+    /// race symmetrically with [`Self::flush_transit_pending_if_session_ready`].
+    pub async fn flush_pending_if_session_ready(&self, peer: &[u8; 32]) -> bool {
+        let tx = {
+            let routes = self.sessions_read();
+            routes.get(peer).map(|r| r.tx.clone())
+        };
+        let Some(tx) = tx else {
+            return false;
+        };
+        let pending: Vec<PendingTransitEntry> = self
+            .take_pending_sends_with_deadlines(peer)
+            .into_iter()
+            .map(|(dl, msg)| (dl, msg, None))
+            .collect();
+        if pending.is_empty() {
+            return true;
+        }
+        let _ = self
+            .flush_pending(
+                peer,
+                &tx,
+                pending,
+                false,
+                queued_class_of,
+                |p, m, deadline, _| self.queue_i2np_with_deadline(p, m, deadline),
+            )
+            .await;
+        true
+    }
+
     /// Queues a forwarded transit message, either a relayed build request or reply
     /// or an OBEP endpoint delivery, for a peer that has no live session yet. It is
     /// kept strictly separate from [`Self::queue_i2np`]: transit never occupies
     /// local dial slots, its TTL is bounded by 6 s and by the message's own I2NP
     /// `exp`, and its caps are far smaller.
     pub fn queue_transit_i2np(&self, peer: [u8; 32], msg: I2npOutbound) -> bool {
-        self.queue_transit_i2np_inner(peer, msg, None, false)
+        self.queue_transit_i2np_inner(peer, msg, None, false, None) == TransitQueueInsert::Queued
     }
 
     /// Like [`Self::queue_transit_i2np`], preserving the caller's remaining
@@ -3937,7 +4392,32 @@ impl RouterContext {
         msg: I2npOutbound,
         deadline_ms: u64,
     ) -> bool {
-        self.queue_transit_i2np_inner(peer, msg, Some(deadline_ms), false)
+        self.queue_transit_i2np_with_deadline_reason(peer, msg, deadline_ms)
+            == TransitQueueInsert::Queued
+    }
+
+    /// Like [`Self::queue_transit_i2np_with_deadline`], distinguishing an expired
+    /// message from a per-peer cap refusal.
+    pub fn queue_transit_i2np_with_deadline_reason(
+        &self,
+        peer: [u8; 32],
+        msg: I2npOutbound,
+        deadline_ms: u64,
+    ) -> TransitQueueInsert {
+        self.queue_transit_i2np_inner(peer, msg, Some(deadline_ms), false, None)
+    }
+
+    /// Like [`Self::queue_transit_i2np_with_deadline_reason`], attaching an
+    /// optional [`TransitRollback`] guard that fires if this `BuildRelay`
+    /// expires, is evicted, or fails before reaching a transport channel.
+    pub fn queue_transit_i2np_with_deadline_and_rollback(
+        &self,
+        peer: [u8; 32],
+        msg: I2npOutbound,
+        deadline_ms: u64,
+        rollback: Option<TransitRollback>,
+    ) -> TransitQueueInsert {
+        self.queue_transit_i2np_inner(peer, msg, Some(deadline_ms), false, rollback)
     }
 
     fn queue_transit_i2np_requeue(
@@ -3945,8 +4425,10 @@ impl RouterContext {
         peer: [u8; 32],
         msg: I2npOutbound,
         deadline_ms: u64,
+        rollback: Option<TransitRollback>,
     ) -> bool {
-        self.queue_transit_i2np_inner(peer, msg, Some(deadline_ms), true)
+        self.queue_transit_i2np_inner(peer, msg, Some(deadline_ms), true, rollback)
+            == TransitQueueInsert::Queued
     }
 
     fn queue_transit_i2np_inner(
@@ -3955,7 +4437,8 @@ impl RouterContext {
         msg: I2npOutbound,
         explicit_deadline: Option<u64>,
         is_requeue: bool,
-    ) -> bool {
+        rollback: Option<TransitRollback>,
+    ) -> TransitQueueInsert {
         let diag = transit_diagnostics_enabled();
         let now = now_ms();
         let Some(expires) = Self::effective_pending_deadline(
@@ -3970,92 +4453,223 @@ impl RouterContext {
                     .refused_expired
                     .fetch_add(1, Ordering::Relaxed);
             }
-            return false;
+            drop(rollback);
+            return TransitQueueInsert::RefusedExpired;
         };
-        let mut map = self
-            .inner
-            .pending_transit_sends
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !map.contains_key(&peer) && map.len() >= MAX_TRANSIT_PENDING_PEERS {
-            // The eviction rule matches the local queue: the victim that has been
-            // waiting longest is about to expire anyway.
-            let victim = map
-                .iter()
-                .min_by_key(|(_, list)| list.first().map_or(0, |(expires, _)| *expires))
-                .map(|(key, _)| *key);
-            if let Some(victim) = victim {
-                if let Some(removed) = map.remove(&victim) {
-                    if diag {
-                        self.inner
-                            .transit_pending_stats
-                            .evicted_peers
-                            .fetch_add(1, Ordering::Relaxed);
-                        self.inner
-                            .transit_pending_stats
-                            .evicted_messages
-                            .fetch_add(removed.len() as u64, Ordering::Relaxed);
+        // Collect evicted/pruned entries and drop them *outside* the map lock so
+        // `TransitRollback::drop` never runs under `pending_transit_sends`.
+        let mut deferred_drops: Vec<PendingTransitEntry> = Vec::new();
+        let outcome = {
+            let mut map = self
+                .inner
+                .pending_transit_sends
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !map.contains_key(&peer) && map.len() >= MAX_TRANSIT_PENDING_PEERS {
+                // The eviction rule matches the local queue: the victim that has been
+                // waiting longest is about to expire anyway.
+                let victim = map
+                    .iter()
+                    .min_by_key(|(_, list)| list.first().map_or(0, |(expires, _, _)| *expires))
+                    .map(|(key, _)| *key);
+                if let Some(victim) = victim {
+                    if let Some(removed) = map.remove(&victim) {
+                        if diag {
+                            self.inner
+                                .transit_pending_stats
+                                .evicted_peers
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.inner
+                                .transit_pending_stats
+                                .evicted_messages
+                                .fetch_add(removed.len() as u64, Ordering::Relaxed);
+                        }
+                        deferred_drops.extend(removed);
                     }
                 }
             }
-        }
-        let list = map.entry(peer).or_default();
-        let before_retain = list.len();
-        list.retain(|(expires, _)| *expires > now);
-        if diag && list.len() < before_retain {
-            self.inner
-                .transit_pending_stats
-                .expired_on_prune
-                .fetch_add((before_retain - list.len()) as u64, Ordering::Relaxed);
-        }
-        if list.len() >= TRANSIT_PENDING_MAX_PER_PEER {
-            if diag && !is_requeue {
+            let list = map.entry(peer).or_default();
+            let before_retain = list.len();
+            let mut live_list = Vec::with_capacity(list.len());
+            for entry in list.drain(..) {
+                if entry.0 > now {
+                    live_list.push(entry);
+                } else {
+                    deferred_drops.push(entry);
+                }
+            }
+            *list = live_list;
+            if diag && list.len() < before_retain {
                 self.inner
                     .transit_pending_stats
-                    .refused_per_peer_cap
-                    .fetch_add(1, Ordering::Relaxed);
+                    .expired_on_prune
+                    .fetch_add((before_retain - list.len()) as u64, Ordering::Relaxed);
             }
-            return false;
-        }
-        list.push((expires, msg));
-        if diag && !is_requeue {
-            self.inner
-                .transit_pending_stats
-                .queued
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        true
+            if list.len() >= TRANSIT_PENDING_MAX_PER_PEER {
+                self.sync_transit_pending_counts(&map);
+                if diag && !is_requeue {
+                    self.inner
+                        .transit_pending_stats
+                        .refused_per_peer_cap
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                TransitQueueInsert::RefusedPerPeerCap
+            } else {
+                list.push((expires, msg, rollback));
+                self.sync_transit_pending_counts(&map);
+                if diag && !is_requeue {
+                    self.inner
+                        .transit_pending_stats
+                        .queued
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                TransitQueueInsert::Queued
+            }
+        };
+        drop(deferred_drops);
+        outcome
     }
 
     /// Takes the non-expired queued transit messages for `peer`, together with
-    /// their deadlines.
+    /// their deadlines and optional build-rollback guards.
     fn take_pending_transit_sends_with_deadlines(
         &self,
         peer: &[u8; 32],
-    ) -> Vec<(u64, I2npOutbound)> {
+    ) -> Vec<PendingTransitEntry> {
         let diag = transit_diagnostics_enabled();
         let now = now_ms();
-        let mut map = self
+        let mut expired_drops: Vec<PendingTransitEntry> = Vec::new();
+        let taken = {
+            let mut map = self
+                .inner
+                .pending_transit_sends
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let taken = map
+                .remove(peer)
+                .map(|list| {
+                    let total = list.len();
+                    let mut live = Vec::with_capacity(total);
+                    for entry in list {
+                        if entry.0 > now {
+                            live.push(entry);
+                        } else {
+                            expired_drops.push(entry);
+                        }
+                    }
+                    if diag && live.len() < total {
+                        self.inner
+                            .transit_pending_stats
+                            .expired_on_prune
+                            .fetch_add((total - live.len()) as u64, Ordering::Relaxed);
+                    }
+                    live
+                })
+                .unwrap_or_default();
+            self.sync_transit_pending_counts(&map);
+            taken
+        };
+        drop(expired_drops);
+        taken
+    }
+
+    /// Records a rolled-back transit tunnel whose `BuildRelay` dropped before
+    /// reaching any transport channel.
+    #[inline]
+    pub fn note_transit_build_rollback(&self) {
+        if let Some(_g) =
+            i2p_metrics::diag::DiagWriteGuard::try_enter(i2p_metrics::DiagGroup::Transit)
+        {
+            self.inner
+                .transit_pending_stats
+                .build_rollbacks
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records a transit message needing a session *before* `is_unreachable`
+    /// pre-filtering so A/B delivery fractions share a common denominator.
+    #[inline]
+    pub fn note_transit_dial_demand(&self) {
+        if transit_diagnostics_enabled() {
+            self.inner
+                .transit_pending_stats
+                .demand_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns `(min_remaining_ms, max_remaining_ms)` across live buffered
+    /// messages for `peer` in the queue matching `class`.
+    pub fn pending_deadline_bounds(
+        &self,
+        peer: &[u8; 32],
+        class: DialClass,
+    ) -> Option<PendingDeadlineBounds> {
+        let now = now_ms();
+        let mut min_rem = u64::MAX;
+        let mut max_rem = 0u64;
+        let mut found = false;
+        match class {
+            DialClass::Local => {
+                let map = self
+                    .inner
+                    .pending_sends
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let list = map.get(peer)?;
+                for (expires, _) in list {
+                    if *expires > now {
+                        let rem = *expires - now;
+                        min_rem = min_rem.min(rem);
+                        max_rem = max_rem.max(rem);
+                        found = true;
+                    }
+                }
+            }
+            DialClass::Transit => {
+                let map = self
+                    .inner
+                    .pending_transit_sends
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let list = map.get(peer)?;
+                for (expires, _, _) in list {
+                    if *expires > now {
+                        let rem = *expires - now;
+                        min_rem = min_rem.min(rem);
+                        max_rem = max_rem.max(rem);
+                        found = true;
+                    }
+                }
+            }
+            DialClass::Warmup => return None,
+        }
+        found.then_some(PendingDeadlineBounds {
+            min_remaining_ms: min_rem,
+            max_remaining_ms: max_rem,
+        })
+    }
+
+    /// Lock-free Category 2 gauge: sum of queued messages across local and
+    /// transit dial buffers (mirrored on every mutation under the buffer lock).
+    pub fn dial_queue_current(&self) -> usize {
+        self.inner.pending_local_messages.load(Ordering::Relaxed)
+            + self.inner.pending_transit_messages.load(Ordering::Relaxed)
+    }
+
+    /// Lock-free Category 2 gauge: unique peers currently waiting in the
+    /// dial dispatcher's coalescing demand table (excluding active dials).
+    pub fn dial_demand_depth(&self) -> usize {
+        let sink = self
             .inner
-            .pending_transit_sends
+            .connect_req
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.remove(peer)
-            .map(|list| {
-                let total = list.len();
-                let live: Vec<(u64, I2npOutbound)> = list
-                    .into_iter()
-                    .filter(|(expires, _)| *expires > now)
-                    .collect();
-                if diag && live.len() < total {
-                    self.inner
-                        .transit_pending_stats
-                        .expired_on_prune
-                        .fetch_add((total - live.len()) as u64, Ordering::Relaxed);
-                }
-                live
-            })
-            .unwrap_or_default()
+        match sink.as_ref() {
+            Some(ConnectSink::Hub(hub)) => hub.demand_depth(),
+            _ => 0,
+        }
     }
 
     /// Snapshot of the on-demand transit dial-on-demand queue diagnostics.
@@ -4073,6 +4687,8 @@ impl RouterContext {
         TransitPendingSnapshot {
             pending_peers,
             pending_messages,
+            in_flush: s.in_flush.load(Ordering::Relaxed),
+            demand_total: s.demand_total.load(Ordering::Relaxed),
             queued: s.queued.load(Ordering::Relaxed),
             refused_expired: s.refused_expired.load(Ordering::Relaxed),
             refused_per_peer_cap: s.refused_per_peer_cap.load(Ordering::Relaxed),
@@ -4089,6 +4705,7 @@ impl RouterContext {
             flushed_requeued: s.flushed_requeued.load(Ordering::Relaxed),
             flushed_requeue_dropped: s.flushed_requeue_dropped.load(Ordering::Relaxed),
             flushed_closed_dropped: s.flushed_closed_dropped.load(Ordering::Relaxed),
+            build_rollbacks: s.build_rollbacks.load(Ordering::Relaxed),
         }
     }
 
@@ -4096,6 +4713,7 @@ impl RouterContext {
     /// window.
     pub fn reset_transit_pending_stats(&self) {
         let s = &self.inner.transit_pending_stats;
+        s.demand_total.store(0, Ordering::Relaxed);
         s.queued.store(0, Ordering::Relaxed);
         s.refused_expired.store(0, Ordering::Relaxed);
         s.refused_per_peer_cap.store(0, Ordering::Relaxed);
@@ -4110,6 +4728,7 @@ impl RouterContext {
         s.flushed_requeued.store(0, Ordering::Relaxed);
         s.flushed_requeue_dropped.store(0, Ordering::Relaxed);
         s.flushed_closed_dropped.store(0, Ordering::Relaxed);
+        s.build_rollbacks.store(0, Ordering::Relaxed);
         self.reset_dial_dispatcher_stats();
     }
 
@@ -4146,7 +4765,7 @@ impl RouterContext {
                 pending,
                 true,
                 |_| SendClass::Transit,
-                |p, m, deadline| self.queue_transit_i2np_requeue(p, m, deadline),
+                |p, m, deadline, rb| self.queue_transit_i2np_requeue(p, m, deadline, rb),
             )
             .await;
         if flushed > 0 && transit_diagnostics_enabled() {
@@ -4162,7 +4781,9 @@ impl RouterContext {
     /// [`transit_diagnostics_enabled`] is `true`.
     #[inline]
     pub fn note_dial_demand_enqueued(&self) {
-        if transit_diagnostics_enabled() {
+        if let Some(_g) =
+            i2p_metrics::diag::DiagWriteGuard::try_enter(i2p_metrics::DiagGroup::Transit)
+        {
             self.inner
                 .dial_dispatcher_stats
                 .demand_enqueued
@@ -4172,7 +4793,9 @@ impl RouterContext {
 
     #[inline]
     pub fn note_dial_demand_deduped(&self) {
-        if transit_diagnostics_enabled() {
+        if let Some(_g) =
+            i2p_metrics::diag::DiagWriteGuard::try_enter(i2p_metrics::DiagGroup::Transit)
+        {
             self.inner
                 .dial_dispatcher_stats
                 .demand_deduped
@@ -4182,7 +4805,9 @@ impl RouterContext {
 
     #[inline]
     pub fn note_dial_demand_dropped_backlog(&self) {
-        if transit_diagnostics_enabled() {
+        if let Some(_g) =
+            i2p_metrics::diag::DiagWriteGuard::try_enter(i2p_metrics::DiagGroup::Transit)
+        {
             self.inner
                 .dial_dispatcher_stats
                 .demand_dropped_backlog
@@ -4192,7 +4817,9 @@ impl RouterContext {
 
     #[inline]
     pub fn note_dial_skipped_has_session(&self) {
-        if transit_diagnostics_enabled() {
+        if let Some(_g) =
+            i2p_metrics::diag::DiagWriteGuard::try_enter(i2p_metrics::DiagGroup::Transit)
+        {
             self.inner
                 .dial_dispatcher_stats
                 .skipped_has_session
@@ -4202,7 +4829,9 @@ impl RouterContext {
 
     #[inline]
     pub fn note_dial_skipped_in_flight(&self) {
-        if transit_diagnostics_enabled() {
+        if let Some(_g) =
+            i2p_metrics::diag::DiagWriteGuard::try_enter(i2p_metrics::DiagGroup::Transit)
+        {
             self.inner
                 .dial_dispatcher_stats
                 .skipped_in_flight
@@ -4212,7 +4841,9 @@ impl RouterContext {
 
     #[inline]
     pub fn note_dial_skipped_unreachable(&self) {
-        if transit_diagnostics_enabled() {
+        if let Some(_g) =
+            i2p_metrics::diag::DiagWriteGuard::try_enter(i2p_metrics::DiagGroup::Transit)
+        {
             self.inner
                 .dial_dispatcher_stats
                 .skipped_unreachable
@@ -4221,8 +4852,22 @@ impl RouterContext {
     }
 
     #[inline]
+    pub fn note_dial_skipped_soft_backoff(&self) {
+        if let Some(_g) =
+            i2p_metrics::diag::DiagWriteGuard::try_enter(i2p_metrics::DiagGroup::Transit)
+        {
+            self.inner
+                .dial_dispatcher_stats
+                .skipped_soft_backoff
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
     pub fn note_dial_deferred_no_slot(&self) {
-        if transit_diagnostics_enabled() {
+        if let Some(_g) =
+            i2p_metrics::diag::DiagWriteGuard::try_enter(i2p_metrics::DiagGroup::Transit)
+        {
             self.inner
                 .dial_dispatcher_stats
                 .deferred_no_slot
@@ -4231,14 +4876,359 @@ impl RouterContext {
     }
 
     #[inline]
-    pub fn note_dial_started(&self, demand_wait_ms: Option<u64>) {
+    pub fn note_dial_local_waited_in_flight(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        if let Some(_g) =
+            i2p_metrics::diag::DiagWriteGuard::try_enter(i2p_metrics::DiagGroup::Transit)
+        {
+            self.inner
+                .dial_dispatcher_stats
+                .local_waited_in_flight
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Records a short-budget cancellation for `peer`. After
+    /// [`BUDGET_CANCEL_STREAK_THRESHOLD`] consecutive cancellations within
+    /// [`BUDGET_CANCEL_STREAK_WINDOW_MS`], places `peer` into a short
+    /// [`BUDGET_CANCEL_BACKOFF_MS`] transit-only backoff without touching
+    /// `PeerProfiles` or blocking `Local` dials.
+    pub fn note_dial_budget_cancelled(&self, peer: &[u8; 32]) {
+        let now = now_ms();
+        let mut map = self
+            .inner
+            .dial_soft_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(peer) && map.len() >= DIAL_SOFT_BACKOFF_CAP {
+            map.retain(|_, e| {
+                e.backoff_until_ms > now
+                    || now.saturating_sub(e.last_cancel_ms) <= BUDGET_CANCEL_STREAK_WINDOW_MS
+            });
+            if map.len() >= DIAL_SOFT_BACKOFF_CAP {
+                if let Some(victim) = map
+                    .iter()
+                    .min_by_key(|(_, e)| e.backoff_until_ms.max(e.last_cancel_ms))
+                    .map(|(k, _)| *k)
+                {
+                    map.remove(&victim);
+                }
+            }
+        }
+        let e = map.entry(*peer).or_default();
+        if e.last_cancel_ms != 0
+            && now.saturating_sub(e.last_cancel_ms) > BUDGET_CANCEL_STREAK_WINDOW_MS
+        {
+            e.budget_cancel_streak = 0;
+        }
+        e.budget_cancel_streak = e.budget_cancel_streak.saturating_add(1);
+        e.last_cancel_ms = now;
+        if e.budget_cancel_streak >= BUDGET_CANCEL_STREAK_THRESHOLD {
+            e.backoff_until_ms = e
+                .backoff_until_ms
+                .max(now.saturating_add(BUDGET_CANCEL_BACKOFF_MS));
+            e.budget_cancel_streak = 0;
+        }
+    }
+
+    /// Records that `peer` currently has no locally dialable address in NetDB
+    /// (e.g., IPv6-only on an IPv4-only host, or firewalled without a direct
+    /// address), placing it into a [`NO_CANDIDATE_BACKOFF_MS`] transit backoff
+    /// without touching `PeerProfiles`.
+    pub fn note_dial_no_candidate(&self, peer: &[u8; 32]) {
+        let now = now_ms();
+        let mut map = self
+            .inner
+            .dial_soft_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(peer) && map.len() >= DIAL_SOFT_BACKOFF_CAP {
+            map.retain(|_, e| {
+                e.backoff_until_ms > now
+                    || now.saturating_sub(e.last_cancel_ms) <= BUDGET_CANCEL_STREAK_WINDOW_MS
+            });
+            if map.len() >= DIAL_SOFT_BACKOFF_CAP {
+                if let Some(victim) = map
+                    .iter()
+                    .min_by_key(|(_, e)| e.backoff_until_ms.max(e.last_cancel_ms))
+                    .map(|(k, _)| *k)
+                {
+                    map.remove(&victim);
+                }
+            }
+        }
+        let e = map.entry(*peer).or_default();
+        e.backoff_until_ms = e
+            .backoff_until_ms
+            .max(now.saturating_add(NO_CANDIDATE_BACKOFF_MS));
+    }
+
+    /// Clears any soft transit dial backoff for `peer` (called on session
+    /// registration or when a fresh `RouterInfo` is stored).
+    pub fn clear_dial_soft_backoff(&self, peer: &[u8; 32]) {
+        let mut map = self
+            .inner
+            .dial_soft_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(peer);
+    }
+
+    /// Synchronous O(1) check whether `peer` is currently in soft transit dial
+    /// backoff (`BudgetCancelled` streak or `no_candidate`). Never blocks `Local`.
+    pub fn is_transit_dial_backed_off(&self, peer: &[u8; 32]) -> bool {
+        let now = now_ms();
+        let map = self
+            .inner
+            .dial_soft_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(peer)
+            .is_some_and(|e| e.backoff_until_ms > now)
+    }
+
+    /// Records outbound traffic against the live session's lock-free
+    /// activity counters (batched into `PeerProfiles` by the reaper tick).
+    #[inline]
+    pub fn note_session_outbound(&self, peer: &[u8; 32], msgs: u64, bytes: u64) {
+        let routes = self.sessions_read();
+        if let Some(route) = routes.get(peer) {
+            route.activity.note_sent(msgs, bytes);
+        }
+    }
+
+    /// Records inbound traffic against the live session's lock-free
+    /// activity counters (batched into `PeerProfiles` by the reaper tick).
+    #[inline]
+    pub fn note_session_activity(&self, peer: &[u8; 32], msgs: u64, bytes: u64) {
+        let routes = self.sessions_read();
+        if let Some(route) = routes.get(peer) {
+            route.activity.note_received(msgs, bytes);
+        }
+    }
+
+    /// Harvests lock-free traffic, goodput, and backlog-drop deltas from all
+    /// live sessions for a single batched update into `PeerProfiles`.
+    pub fn drain_session_traffic_deltas(
+        &self,
+        now_secs: u64,
+    ) -> Vec<crate::profiles::SessionTrafficDelta> {
+        let routes = self.sessions_read();
+        let mut out = Vec::new();
+        for (peer, route) in routes.iter() {
+            if let Some(d) = route.activity.drain_delta(*peer, now_secs) {
+                out.push(d);
+            }
+        }
+        out
+    }
+
+    /// Publishes session-pool congestion pressure (`0..=95`) computed by the
+    /// unified session reaper so transit build admission throttles smoothly
+    /// when the active working set saturates `session_max` or host resources.
+    #[inline]
+    pub fn set_session_pool_congestion_pct(&self, pct: u8) {
+        self.inner
+            .session_pool_congestion_pct
+            .store(pct, Ordering::Relaxed);
+    }
+
+    /// Reads the latest session-pool congestion pressure (`0..=95`).
+    #[inline]
+    pub fn session_pool_congestion_pct(&self) -> u8 {
+        self.inner
+            .session_pool_congestion_pct
+            .load(Ordering::Relaxed)
+    }
+
+    /// Requests a single Padding-only keepalive on an idle NTCP2 session that
+    /// still carries active tunnels so it does not drop at the 120 s idle cliff.
+    #[inline]
+    pub fn request_session_keepalive(&self, peer: &[u8; 32]) {
+        let routes = self.sessions_read();
+        if let Some(route) = routes.get(peer) {
+            if let Some(probe) = &route.probe {
+                probe.request_keepalive();
+            }
+        }
+    }
+
+    /// Closes an active NTCP2 session by removing its route entry; dropping the
+    /// channel sender triggers the NTCP2 session task's standard `Termination`
+    /// block and clean TCP close without touching SSU2 sessions.
+    pub fn close_ntcp2_session(&self, peer: &[u8; 32]) -> bool {
+        let is_ntcp2 = {
+            let meta = self
+                .inner
+                .session_meta
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            meta.get(peer)
+                .is_some_and(|m| m.transport == SessionTransport::Ntcp2)
+        };
+        if !is_ntcp2 {
+            return false;
+        }
+        let removed = self.sessions_write().remove(peer).is_some();
+        if removed {
+            if let Ok(mut meta) = self.inner.session_meta.lock() {
+                meta.remove(peer);
+            }
+        }
+        removed
+    }
+
+    /// Builds a unified, transport-neutral snapshot of all live sessions for
+    /// [`crate::session_reaper::plan_evictions`] using only short synchronous
+    /// reads (never awaiting `PeerProfiles`).
+    pub fn session_reaper_candidates(
+        &self,
+        pinned_peers: &HashSet<[u8; 32]>,
+        transit_counts: &HashMap<[u8; 32], u32>,
+    ) -> (Vec<crate::session_reaper::SessionCandidate>, usize) {
+        let now = now_ms();
+        let introducers: HashSet<[u8; 32]> = self
+            .network_status()
+            .introducers
+            .into_iter()
+            .map(|i| i.peer_hash)
+            .collect();
+        let routes = self.sessions_read();
+        let meta = self
+            .inner
+            .session_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let backoff = self
+            .inner
+            .dial_soft_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let mut out = Vec::with_capacity(routes.len());
+        let mut ntcp2_count = 0usize;
+        for (peer, route) in routes.iter() {
+            let (transport, outbound) = match meta.get(peer) {
+                Some(m) => (m.transport, m.outbound),
+                None => (SessionTransport::Ntcp2, false),
+            };
+            if transport == SessionTransport::Ntcp2 {
+                ntcp2_count += 1;
+            }
+            let max_cap = route.tx.max_capacity();
+            let is_backlogged = (max_cap > 0
+                && max_cap.saturating_sub(route.tx.capacity()) * 2 >= max_cap)
+                || route.probe.as_ref().is_some_and(|p| p.is_backlogged());
+            let is_undialable = backoff
+                .get(peer)
+                .is_some_and(|e| e.backoff_until_ms > now);
+            let is_pinned = pinned_peers.contains(peer) || introducers.contains(peer);
+            let transit_tunnels = transit_counts.get(peer).copied().unwrap_or(0);
+
+            out.push(crate::session_reaper::SessionCandidate {
+                peer: *peer,
+                transport,
+                outbound,
+                created_secs: route.activity.created_secs,
+                last_active_secs: route.activity.last_active_secs.load(Ordering::Relaxed),
+                msg_count: route.activity.msg_count.load(Ordering::Relaxed),
+                bytes_total: route.activity.bytes_total(),
+                is_backlogged,
+                is_undialable,
+                is_pinned,
+                transit_tunnels,
+            });
+        }
+        (out, ntcp2_count)
+    }
+
+    /// Returns peers currently backed by an active SSU2 session in one lock
+    /// acquisition without awaiting.
+    #[allow(dead_code)]
+    pub fn active_ssu2_peers(&self) -> Vec<[u8; 32]> {
+        let routes = self.sessions_read();
+        let meta = self
+            .inner
+            .session_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        routes
+            .keys()
+            .filter(|pk| {
+                meta.get(*pk)
+                    .is_some_and(|m| m.transport == SessionTransport::Ssu2)
+            })
+            .copied()
+            .collect()
+    }
+
+    #[inline]
+    pub fn note_dial_dropped_expired(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        if let Some(_g) =
+            i2p_metrics::diag::DiagWriteGuard::try_enter(i2p_metrics::DiagGroup::Transit)
+        {
+            self.inner
+                .dial_dispatcher_stats
+                .dropped_expired_before_dial
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn note_dial_dropped_low_slack(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        if let Some(_g) =
+            i2p_metrics::diag::DiagWriteGuard::try_enter(i2p_metrics::DiagGroup::Transit)
+        {
+            self.inner
+                .dial_dispatcher_stats
+                .dropped_low_slack
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn note_dial_controller_events(&self, events: crate::dial_controller::ControllerTickEvents) {
+        if !events.mode_switched_to_lifo
+            && !events.concurrency_increased
+            && !events.concurrency_decreased
+        {
+            return;
+        }
+        if let Some(_g) =
+            i2p_metrics::diag::DiagWriteGuard::try_enter(i2p_metrics::DiagGroup::Transit)
+        {
+            let s = &self.inner.dial_dispatcher_stats;
+            if events.mode_switched_to_lifo {
+                s.mode_switches_lifo.fetch_add(1, Ordering::Relaxed);
+            }
+            if events.concurrency_increased {
+                s.concurrency_inc.fetch_add(1, Ordering::Relaxed);
+            }
+            if events.concurrency_decreased {
+                s.concurrency_dec.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn note_dial_started_classed(&self, class: DialClass, demand_wait_ms: Option<u64>) {
         self.inner
             .dial_dispatcher_stats
             .active_dials
             .fetch_add(1, Ordering::Relaxed);
-        if !transit_diagnostics_enabled() {
+        let Some(_g) =
+            i2p_metrics::diag::DiagWriteGuard::try_enter(i2p_metrics::DiagGroup::Transit)
+        else {
             return;
-        }
+        };
         let s = &self.inner.dial_dispatcher_stats;
         s.dial_started.fetch_add(1, Ordering::Relaxed);
         if let Some(wait_ms) = demand_wait_ms {
@@ -4247,32 +5237,104 @@ impl RouterContext {
             if wait_ms > s.demand_wait_max_ms.load(Ordering::Relaxed) {
                 s.demand_wait_max_ms.fetch_max(wait_ms, Ordering::Relaxed);
             }
+            match class {
+                DialClass::Local => {
+                    s.demand_wait_local_count.fetch_add(1, Ordering::Relaxed);
+                    s.demand_wait_local_total_ms
+                        .fetch_add(wait_ms, Ordering::Relaxed);
+                    if wait_ms > s.demand_wait_local_max_ms.load(Ordering::Relaxed) {
+                        s.demand_wait_local_max_ms
+                            .fetch_max(wait_ms, Ordering::Relaxed);
+                    }
+                }
+                DialClass::Transit => {
+                    s.demand_wait_transit_count.fetch_add(1, Ordering::Relaxed);
+                    s.demand_wait_transit_total_ms
+                        .fetch_add(wait_ms, Ordering::Relaxed);
+                    if wait_ms > s.demand_wait_transit_max_ms.load(Ordering::Relaxed) {
+                        s.demand_wait_transit_max_ms
+                            .fetch_max(wait_ms, Ordering::Relaxed);
+                    }
+                }
+                DialClass::Warmup => {}
+            }
         }
     }
 
     #[inline]
-    pub fn note_dial_finished(&self, elapsed_ms: Option<u64>, succeeded: bool, timed_out: bool) {
+    pub fn note_dial_finished_outcome(
+        &self,
+        start_epoch: Option<u64>,
+        elapsed_ms: Option<u64>,
+        outcome: DialEnd,
+        half_open_hit: bool,
+    ) {
         let _ = self.inner.dial_dispatcher_stats.active_dials.try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |cur| Some(cur.saturating_sub(1)),
         );
-        if !transit_diagnostics_enabled() {
+        let Some(_g) =
+            i2p_metrics::diag::DiagWriteGuard::try_enter(i2p_metrics::DiagGroup::Transit)
+        else {
             return;
-        }
+        };
         let s = &self.inner.dial_dispatcher_stats;
-        if succeeded {
-            s.dial_succeeded.fetch_add(1, Ordering::Relaxed);
-        } else if timed_out {
-            s.dial_timeout.fetch_add(1, Ordering::Relaxed);
-        } else {
-            s.dial_failed.fetch_add(1, Ordering::Relaxed);
+        if half_open_hit {
+            s.half_open_hits.fetch_add(1, Ordering::Relaxed);
         }
-        if let Some(ms) = elapsed_ms {
-            s.dial_connect_count.fetch_add(1, Ordering::Relaxed);
-            s.dial_connect_total_ms.fetch_add(ms, Ordering::Relaxed);
-            if ms > s.dial_connect_max_ms.load(Ordering::Relaxed) {
-                s.dial_connect_max_ms.fetch_max(ms, Ordering::Relaxed);
+        let same_epoch = start_epoch.is_some_and(|e| {
+            e == i2p_metrics::diag::active_epoch(i2p_metrics::DiagGroup::Transit)
+        });
+        match outcome {
+            DialEnd::Succeeded {
+                rtt_ms,
+                transport,
+                fallback_used,
+                ..
+            } => {
+                s.dial_succeeded.fetch_add(1, Ordering::Relaxed);
+                if fallback_used {
+                    match transport {
+                        DialTransport::Ssu2 => {
+                            s.fallback_ntcp2_to_ssu2_ok.fetch_add(1, Ordering::Relaxed);
+                        }
+                        DialTransport::Ntcp2 => {
+                            s.fallback_ssu2_to_ntcp2_ok.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                if same_epoch {
+                    s.dial_ok_rtt_count.fetch_add(1, Ordering::Relaxed);
+                    s.dial_ok_rtt_total_ms.fetch_add(rtt_ms, Ordering::Relaxed);
+                }
+            }
+            DialEnd::AlreadyConnected => {
+                s.skipped_already_connected.fetch_add(1, Ordering::Relaxed);
+            }
+            DialEnd::Skipped => {
+                s.skipped_no_candidate.fetch_add(1, Ordering::Relaxed);
+            }
+            DialEnd::Failed => {
+                s.dial_failed.fetch_add(1, Ordering::Relaxed);
+            }
+            DialEnd::BudgetCancelled => {
+                s.dial_budget_cancelled.fetch_add(1, Ordering::Relaxed);
+            }
+            DialEnd::HalfOpenLimited => {
+                s.dial_half_open_limited.fetch_add(1, Ordering::Relaxed);
+            }
+            DialEnd::TimedOut => {
+                s.dial_timeout.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if same_epoch {
+            if let Some(ms) = elapsed_ms {
+                s.dial_connect_count.fetch_add(1, Ordering::Relaxed);
+                s.dial_connect_total_ms.fetch_add(ms, Ordering::Relaxed);
+                if ms > s.dial_connect_max_ms.load(Ordering::Relaxed) {
+                    s.dial_connect_max_ms.fetch_max(ms, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -4282,8 +5344,14 @@ impl RouterContext {
         let s = &self.inner.dial_dispatcher_stats;
         let wait_count = s.demand_wait_count.load(Ordering::Relaxed);
         let wait_total = s.demand_wait_total_ms.load(Ordering::Relaxed);
+        let wait_local_count = s.demand_wait_local_count.load(Ordering::Relaxed);
+        let wait_local_total = s.demand_wait_local_total_ms.load(Ordering::Relaxed);
+        let wait_transit_count = s.demand_wait_transit_count.load(Ordering::Relaxed);
+        let wait_transit_total = s.demand_wait_transit_total_ms.load(Ordering::Relaxed);
         let conn_count = s.dial_connect_count.load(Ordering::Relaxed);
         let conn_total = s.dial_connect_total_ms.load(Ordering::Relaxed);
+        let ok_rtt_count = s.dial_ok_rtt_count.load(Ordering::Relaxed);
+        let ok_rtt_total = s.dial_ok_rtt_total_ms.load(Ordering::Relaxed);
         DialDispatcherSnapshot {
             active_dials: s.active_dials.load(Ordering::Relaxed),
             demand_enqueued: s.demand_enqueued.load(Ordering::Relaxed),
@@ -4292,14 +5360,38 @@ impl RouterContext {
             skipped_has_session: s.skipped_has_session.load(Ordering::Relaxed),
             skipped_in_flight: s.skipped_in_flight.load(Ordering::Relaxed),
             skipped_unreachable: s.skipped_unreachable.load(Ordering::Relaxed),
+            skipped_soft_backoff: s.skipped_soft_backoff.load(Ordering::Relaxed),
+            skipped_already_connected: s.skipped_already_connected.load(Ordering::Relaxed),
+            skipped_no_candidate: s.skipped_no_candidate.load(Ordering::Relaxed),
             deferred_no_slot: s.deferred_no_slot.load(Ordering::Relaxed),
+            local_waited_in_flight: s.local_waited_in_flight.load(Ordering::Relaxed),
+            dropped_expired_before_dial: s.dropped_expired_before_dial.load(Ordering::Relaxed),
+            dropped_low_slack: s.dropped_low_slack.load(Ordering::Relaxed),
             dial_started: s.dial_started.load(Ordering::Relaxed),
             dial_succeeded: s.dial_succeeded.load(Ordering::Relaxed),
             dial_failed: s.dial_failed.load(Ordering::Relaxed),
             dial_timeout: s.dial_timeout.load(Ordering::Relaxed),
+            dial_budget_cancelled: s.dial_budget_cancelled.load(Ordering::Relaxed),
+            dial_half_open_limited: s.dial_half_open_limited.load(Ordering::Relaxed),
+            half_open_hits: s.half_open_hits.load(Ordering::Relaxed),
+            dial_ok_rtt_count: ok_rtt_count,
+            dial_ok_rtt_mean_ms: ok_rtt_total.checked_div(ok_rtt_count).unwrap_or(0),
+            mode_switches_lifo: s.mode_switches_lifo.load(Ordering::Relaxed),
+            concurrency_inc: s.concurrency_inc.load(Ordering::Relaxed),
+            concurrency_dec: s.concurrency_dec.load(Ordering::Relaxed),
+            fallback_ntcp2_to_ssu2_ok: s.fallback_ntcp2_to_ssu2_ok.load(Ordering::Relaxed),
+            fallback_ssu2_to_ntcp2_ok: s.fallback_ssu2_to_ntcp2_ok.load(Ordering::Relaxed),
             demand_wait_count: wait_count,
             demand_wait_mean_ms: wait_total.checked_div(wait_count).unwrap_or(0),
             demand_wait_max_ms: s.demand_wait_max_ms.load(Ordering::Relaxed),
+            demand_wait_local_count: wait_local_count,
+            demand_wait_local_mean_ms: wait_local_total.checked_div(wait_local_count).unwrap_or(0),
+            demand_wait_local_max_ms: s.demand_wait_local_max_ms.load(Ordering::Relaxed),
+            demand_wait_transit_count: wait_transit_count,
+            demand_wait_transit_mean_ms: wait_transit_total
+                .checked_div(wait_transit_count)
+                .unwrap_or(0),
+            demand_wait_transit_max_ms: s.demand_wait_transit_max_ms.load(Ordering::Relaxed),
             dial_connect_count: conn_count,
             dial_connect_mean_ms: conn_total.checked_div(conn_count).unwrap_or(0),
             dial_connect_max_ms: s.dial_connect_max_ms.load(Ordering::Relaxed),
@@ -4314,17 +5406,129 @@ impl RouterContext {
         s.skipped_has_session.store(0, Ordering::Relaxed);
         s.skipped_in_flight.store(0, Ordering::Relaxed);
         s.skipped_unreachable.store(0, Ordering::Relaxed);
+        s.skipped_soft_backoff.store(0, Ordering::Relaxed);
+        s.skipped_already_connected.store(0, Ordering::Relaxed);
+        s.skipped_no_candidate.store(0, Ordering::Relaxed);
         s.deferred_no_slot.store(0, Ordering::Relaxed);
+        s.local_waited_in_flight.store(0, Ordering::Relaxed);
+        s.dropped_expired_before_dial.store(0, Ordering::Relaxed);
+        s.dropped_low_slack.store(0, Ordering::Relaxed);
         s.dial_started.store(0, Ordering::Relaxed);
         s.dial_succeeded.store(0, Ordering::Relaxed);
         s.dial_failed.store(0, Ordering::Relaxed);
         s.dial_timeout.store(0, Ordering::Relaxed);
+        s.dial_budget_cancelled.store(0, Ordering::Relaxed);
+        s.dial_half_open_limited.store(0, Ordering::Relaxed);
+        s.half_open_hits.store(0, Ordering::Relaxed);
+        s.dial_ok_rtt_count.store(0, Ordering::Relaxed);
+        s.dial_ok_rtt_total_ms.store(0, Ordering::Relaxed);
+        s.mode_switches_lifo.store(0, Ordering::Relaxed);
+        s.concurrency_inc.store(0, Ordering::Relaxed);
+        s.concurrency_dec.store(0, Ordering::Relaxed);
+        s.fallback_ntcp2_to_ssu2_ok.store(0, Ordering::Relaxed);
+        s.fallback_ssu2_to_ntcp2_ok.store(0, Ordering::Relaxed);
         s.demand_wait_count.store(0, Ordering::Relaxed);
         s.demand_wait_total_ms.store(0, Ordering::Relaxed);
         s.demand_wait_max_ms.store(0, Ordering::Relaxed);
+        s.demand_wait_local_count.store(0, Ordering::Relaxed);
+        s.demand_wait_local_total_ms.store(0, Ordering::Relaxed);
+        s.demand_wait_local_max_ms.store(0, Ordering::Relaxed);
+        s.demand_wait_transit_count.store(0, Ordering::Relaxed);
+        s.demand_wait_transit_total_ms.store(0, Ordering::Relaxed);
+        s.demand_wait_transit_max_ms.store(0, Ordering::Relaxed);
         s.dial_connect_count.store(0, Ordering::Relaxed);
         s.dial_connect_total_ms.store(0, Ordering::Relaxed);
         s.dial_connect_max_ms.store(0, Ordering::Relaxed);
+    }
+
+    /// Registers a live SSU2 half-open probe returning `(outbound_half_open, effective_limit)`.
+    pub fn set_ssu2_half_open_probe(&self, probe: Ssu2HalfOpenProbe) {
+        *self
+            .inner
+            .ssu2_half_open_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(probe);
+    }
+
+    /// Category 3 live pull-state snapshot for `include_state=dial_dispatcher`.
+    pub fn dial_dispatcher_state(&self) -> DialDispatcherStateSnapshot {
+        let now = now_ms();
+        let active_dials = self
+            .inner
+            .dial_dispatcher_stats
+            .active_dials
+            .load(Ordering::Relaxed);
+        let ctrl_snap = {
+            let sink = self
+                .inner
+                .connect_req
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match sink.as_ref() {
+                Some(ConnectSink::Hub(hub)) => hub.state_snapshot(active_dials),
+                _ => DialControllerStateSnapshot {
+                    active_dials,
+                    ..DialControllerStateSnapshot::default()
+                },
+            }
+        };
+        let (pending_local_peers, pending_local_messages, pending_local_live_messages) = {
+            let map = self
+                .inner
+                .pending_sends
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let total: usize = map.values().map(Vec::len).sum();
+            let live: usize = map
+                .values()
+                .map(|l| l.iter().filter(|(exp, _)| *exp > now).count())
+                .sum();
+            (map.len(), total, live)
+        };
+        let (pending_transit_peers, pending_transit_messages, pending_transit_live_messages) = {
+            let map = self
+                .inner
+                .pending_transit_sends
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let total: usize = map.values().map(Vec::len).sum();
+            let live: usize = map
+                .values()
+                .map(|l| l.iter().filter(|(exp, _, _)| *exp > now).count())
+                .sum();
+            (map.len(), total, live)
+        };
+        let ssu2_probe = self
+            .inner
+            .ssu2_half_open_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|f| f());
+        DialDispatcherStateSnapshot {
+            target_concurrency: ctrl_snap.target_concurrency,
+            active_dials: ctrl_snap.active_dials,
+            active_ssu2_dials: ctrl_snap.active_ssu2_dials,
+            ssu2_quota_limit: ctrl_snap.ssu2_quota_limit,
+            transit_queue_mode: TransitQueueMode::from_u8(ctrl_snap.transit_mode).as_str(),
+            pending_demand_local: ctrl_snap.pending_local,
+            pending_demand_transit: ctrl_snap.pending_transit,
+            pending_demand_warmup: ctrl_snap.pending_warmup,
+            pending_demand_unique_peers: ctrl_snap.pending_unique_peers,
+            pending_local_peers,
+            pending_local_messages,
+            pending_local_live_messages,
+            pending_transit_peers,
+            pending_transit_messages,
+            pending_transit_live_messages,
+            transit_in_flush: self
+                .inner
+                .transit_pending_stats
+                .in_flush
+                .load(Ordering::Relaxed),
+            ssu2_outbound_half_open: ssu2_probe.map(|(cur, _)| cur),
+            ssu2_half_open_limit: ssu2_probe.map(|(_, lim)| lim),
+        }
     }
 
     /// Takes the non-expired queued transit messages for `peer`, emptying the
@@ -4333,7 +5537,7 @@ impl RouterContext {
     pub fn take_pending_transit_sends(&self, peer: &[u8; 32]) -> Vec<I2npOutbound> {
         self.take_pending_transit_sends_with_deadlines(peer)
             .into_iter()
-            .map(|(_, msg)| msg)
+            .map(|(_, msg, _)| msg)
             .collect()
     }
 
@@ -4348,7 +5552,7 @@ impl RouterContext {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         match map.get(peer) {
-            Some(list) => list.iter().filter(|(expires, _)| *expires > now).count()
+            Some(list) => list.iter().filter(|(expires, _, _)| *expires > now).count()
                 < TRANSIT_PENDING_MAX_PER_PEER,
             None => map.len() < MAX_TRANSIT_PENDING_PEERS,
         }
@@ -4418,8 +5622,11 @@ impl RouterContext {
                 list.retain(|(expires, _)| *expires > now);
                 !list.is_empty()
             });
-            dropped += before - map.values().map(|v| v.len()).sum::<usize>();
+            let after: usize = map.values().map(|v| v.len()).sum();
+            self.sync_local_pending_counts(&map);
+            dropped += before - after;
         }
+        let mut swept_transit: Vec<PendingTransitEntry> = Vec::new();
         {
             let mut map = self
                 .inner
@@ -4428,10 +5635,20 @@ impl RouterContext {
                 .unwrap_or_else(|e| e.into_inner());
             let before: usize = map.values().map(|v| v.len()).sum();
             map.retain(|_, list| {
-                list.retain(|(expires, _)| *expires > now);
+                let mut live = Vec::with_capacity(list.len());
+                for entry in list.drain(..) {
+                    if entry.0 > now {
+                        live.push(entry);
+                    } else {
+                        swept_transit.push(entry);
+                    }
+                }
+                *list = live;
                 !list.is_empty()
             });
-            let removed_transit = before - map.values().map(|v| v.len()).sum::<usize>();
+            let after: usize = map.values().map(|v| v.len()).sum();
+            self.sync_transit_pending_counts(&map);
+            let removed_transit = before - after;
             if removed_transit > 0 && transit_diagnostics_enabled() {
                 self.inner
                     .transit_pending_stats
@@ -4440,29 +5657,79 @@ impl RouterContext {
             }
             dropped += removed_transit;
         }
+        // Drop swept entries after releasing `pending_transit_sends` so
+        // `TransitRollback` never runs while the map mutex is held.
+        drop(swept_transit);
+        {
+            let mut backoff = self
+                .inner
+                .dial_soft_backoff
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            backoff.retain(|_, e| {
+                e.backoff_until_ms > now
+                    || (e.last_cancel_ms != 0
+                        && now.saturating_sub(e.last_cancel_ms) <= BUDGET_CANCEL_STREAK_WINDOW_MS)
+            });
+        }
         dropped
     }
 
-    /// Installs the dial-request channel. The session establisher owns the
-    /// receiver and dials requested peers immediately.
-    pub fn set_connect_requester(&self, tx: mpsc::UnboundedSender<[u8; 32]>) {
+    /// Installs the bounded coalescing dial-demand hub owned by the session
+    /// establisher.
+    pub fn set_connect_hub(&self, hub: Arc<DialDemandHub>) {
         *self
             .inner
             .connect_req
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(tx);
+            .unwrap_or_else(|e| e.into_inner()) = Some(ConnectSink::Hub(hub));
     }
 
-    /// Asks the session establisher to dial `peer` now, for dial-on-demand.
-    /// Returns `false` when no requester is wired or the requester went away.
-    pub fn request_connect(&self, peer: &[u8; 32]) -> bool {
-        self.inner
+    /// Installs a raw dial-request channel (retained for unit tests that observe
+    /// dial requests directly).
+    #[allow(dead_code)]
+    pub fn set_connect_requester(&self, tx: mpsc::UnboundedSender<DialRequest>) {
+        *self
+            .inner
             .connect_req
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|tx| tx.send(*peer).is_ok())
-            .unwrap_or(false)
+            .unwrap_or_else(|e| e.into_inner()) = Some(ConnectSink::Channel(tx));
+    }
+
+    /// Asks the session establisher to dial `peer` under priority `class`.
+    /// Returns `false` when no requester is wired, the dispatcher closed, or
+    /// the bounded demand table for `class` refused the request.
+    pub fn request_connect_class(&self, peer: &[u8; 32], class: DialClass) -> bool {
+        let sink = self
+            .inner
+            .connect_req
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match sink.as_ref() {
+            Some(ConnectSink::Hub(hub)) => match hub.submit(*peer, class) {
+                SubmitOutcome::Enqueued => {
+                    self.note_dial_demand_enqueued();
+                    true
+                }
+                SubmitOutcome::DedupedOrPromoted => {
+                    self.note_dial_demand_deduped();
+                    true
+                }
+                SubmitOutcome::BacklogFull => {
+                    self.note_dial_demand_dropped_backlog();
+                    false
+                }
+                SubmitOutcome::Closed => false,
+            },
+            Some(ConnectSink::Channel(tx)) => tx.send(DialRequest { peer: *peer, class }).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Asks the session establisher to dial `peer` now under [`DialClass::Local`].
+    /// Returns `false` when no requester is wired or the requester went away.
+    pub fn request_connect(&self, peer: &[u8; 32]) -> bool {
+        self.request_connect_class(peer, DialClass::Local)
     }
 
     /// Hands a router `DatabaseLookup` to the paced requester and returns at once.

@@ -185,6 +185,16 @@ mod session_reaper_tests {
         let picked = select_reap_candidates(&ranked, now, SESSION_REAP_FRESH_GUARD_SECS, 3);
         assert_eq!(picked.len(), 3);
     }
+
+    #[test]
+    fn reap_batch_size_scales_proportionally_for_large_overshoots() {
+        assert_eq!(super::reap_batch_size(0), 0);
+        assert_eq!(super::reap_batch_size(10), 10);
+        assert_eq!(super::reap_batch_size(100), 24);
+        assert_eq!(super::reap_batch_size(240), 24);
+        assert_eq!(super::reap_batch_size(1000), 100);
+        assert_eq!(super::reap_batch_size(5000), 256);
+    }
 }
 
 mod process_memory_tests {
@@ -1315,6 +1325,203 @@ mod dial_peer_tests {
         assert!(!ctx.profiles().is_unreachable(&peer_key).await);
     }
 
+    /// Symmetric fallback: when primary choice is NTCP2 (`prefer_ssu2 = false`)
+    /// and NTCP2 fails, `dial_peer_with_budget` must fall back to SSU2.
+    #[tokio::test]
+    async fn dial_peer_falls_back_from_ntcp2_to_ssu2_symmetrically() {
+        let ctx = make_ctx();
+        let (ri, peer_key) = dual_transport_ipv6_ri();
+        let netdb = NetDb::new();
+        netdb.insert(crate::test_support::seal(ri)).await;
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let o_ssu2 = Arc::clone(&order);
+        let o_ntcp2 = Arc::clone(&order);
+        let budget = crate::context::DialBudget {
+            total_timeout: std::time::Duration::from_secs(10),
+            candidate_timeout: std::time::Duration::from_secs(5),
+            max_candidates: 2,
+            allow_ssu2: true,
+            second_transport_reserve_ms: 0,
+            ipv6_ssu2_cap_ms: None,
+            ipv6_ntcp2_cap_ms: None,
+        };
+        let summary = dial_peer_with_budget(
+            peer_key,
+            &ctx,
+            &netdb,
+            DialFamilyCaps {
+                ssu2_v6: true,
+                tcp_v6: true,
+                ..Default::default()
+            },
+            false, // prefer NTCP2 first
+            budget,
+            move |_cand, _| {
+                let o = Arc::clone(&o_ssu2);
+                Box::pin(async move {
+                    o.lock().unwrap().push("ssu2");
+                    CandidateAttemptOutcome::Succeeded { rtt_ms: 42 }
+                })
+            },
+            move |_cand, _| {
+                let o = Arc::clone(&o_ntcp2);
+                Box::pin(async move {
+                    o.lock().unwrap().push("ntcp2");
+                    CandidateAttemptOutcome::Failed
+                })
+            },
+        )
+        .await;
+        assert_eq!(*order.lock().unwrap(), vec!["ntcp2", "ssu2"]);
+        assert_eq!(
+            summary.outcome,
+            crate::context::DialEnd::Succeeded {
+                rtt_ms: 42,
+                transport: crate::context::DialTransport::Ssu2,
+                is_v6: true,
+                fallback_used: true,
+            }
+        );
+        assert!(!ctx.profiles().is_unreachable(&peer_key).await);
+    }
+
+    /// `BudgetCancelled` and `HalfOpenLimited` must never charge `connect_failure`
+    /// or mark a peer unreachable, even across repeated attempts.
+    #[tokio::test]
+    async fn dial_peer_budget_cancelled_and_half_open_do_not_penalize_profile() {
+        let ctx = make_ctx();
+        let (ri, peer_key) = dual_transport_ipv6_ri();
+        let netdb = NetDb::new();
+        netdb.insert(crate::test_support::seal(ri)).await;
+        let caps = DialFamilyCaps {
+            ssu2_v6: true,
+            tcp_v6: true,
+            ..Default::default()
+        };
+        let budget = crate::context::DialBudget {
+            total_timeout: std::time::Duration::from_secs(2),
+            candidate_timeout: std::time::Duration::from_secs(1),
+            max_candidates: 2,
+            allow_ssu2: true,
+            second_transport_reserve_ms: 800,
+            ipv6_ssu2_cap_ms: None,
+            ipv6_ntcp2_cap_ms: None,
+        };
+        for _ in 0..3 {
+            let s = dial_peer_with_budget(
+                peer_key,
+                &ctx,
+                &netdb,
+                caps,
+                true,
+                budget,
+                |_, _| Box::pin(async { CandidateAttemptOutcome::BudgetCancelled }),
+                |_, _| Box::pin(async { CandidateAttemptOutcome::BudgetCancelled }),
+            )
+            .await;
+            assert_eq!(s.outcome, crate::context::DialEnd::BudgetCancelled);
+            assert!(
+                !ctx.profiles().is_unreachable(&peer_key).await,
+                "BudgetCancelled must never mark a peer unreachable"
+            );
+        }
+
+        // HalfOpenLimited on SSU2 followed by NTCP2 success must record `half_open_hit`
+        // and still return `Succeeded { fallback_used: true }`.
+        let s2 = dial_peer_with_budget(
+            peer_key,
+            &ctx,
+            &netdb,
+            caps,
+            true,
+            budget,
+            |_, _| Box::pin(async { CandidateAttemptOutcome::HalfOpenLimited }),
+            |_, _| Box::pin(async { CandidateAttemptOutcome::Succeeded { rtt_ms: 80 } }),
+        )
+        .await;
+        assert!(s2.half_open_hit);
+        assert_eq!(
+            s2.outcome,
+            crate::context::DialEnd::Succeeded {
+                rtt_ms: 80,
+                transport: crate::context::DialTransport::Ntcp2,
+                is_v6: true,
+                fallback_used: true,
+            }
+        );
+        assert!(!ctx.profiles().is_unreachable(&peer_key).await);
+    }
+
+    /// Regression: when `max_candidates == 2` and both attempted candidates
+    /// return genuine `Failed` (never truncated by timer), the outcome must be
+    /// `DialEnd::Failed` and charge `connect_failure` rather than being masked
+    /// as `BudgetCancelled`. Conversely, a >=1.5 s IPv6 `BudgetCancelled` still
+    /// records `v6_*_fail` so `Ipv6Tracker` detects broken outbound IPv6.
+    #[tokio::test]
+    async fn dial_peer_reports_real_failure_under_max_candidates_and_tracks_v6_budget_cancel() {
+        let ctx = make_ctx();
+        let (ri, peer_key) = dual_transport_ipv6_ri();
+        let netdb = NetDb::new();
+        netdb.insert(crate::test_support::seal(ri)).await;
+        let caps = DialFamilyCaps {
+            ssu2_v6: true,
+            tcp_v6: true,
+            ..Default::default()
+        };
+        let budget = crate::context::DialBudget {
+            total_timeout: std::time::Duration::from_secs(4),
+            candidate_timeout: std::time::Duration::from_secs(2),
+            max_candidates: 2,
+            allow_ssu2: true,
+            second_transport_reserve_ms: 0,
+            ipv6_ssu2_cap_ms: None,
+            ipv6_ntcp2_cap_ms: None,
+        };
+
+        // Two consecutive real-failure dials must mark the peer unreachable.
+        for _ in 0..2 {
+            let s = dial_peer_with_budget(
+                peer_key,
+                &ctx,
+                &netdb,
+                caps,
+                true,
+                budget,
+                |_, _| Box::pin(async { CandidateAttemptOutcome::Failed }),
+                |_, _| Box::pin(async { CandidateAttemptOutcome::Failed }),
+            )
+            .await;
+            assert_eq!(s.outcome, crate::context::DialEnd::Failed);
+            assert_eq!(s.v6_ssu2_fail, 1);
+            assert_eq!(s.v6_ntcp2_fail, 1);
+        }
+        assert!(ctx.profiles().is_unreachable(&peer_key).await);
+
+        // On a fresh peer, >=1.5 s IPv6 BudgetCancelled increments v6_*_fail and
+        // activates soft backoff after 3 consecutive cancellations without marking
+        // PeerProfiles unreachable.
+        let (ri2, peer2) = dual_transport_ipv6_ri();
+        netdb.insert(crate::test_support::seal(ri2)).await;
+        for _ in 0..3 {
+            let s = dial_peer_with_budget(
+                peer2,
+                &ctx,
+                &netdb,
+                caps,
+                true,
+                budget,
+                |_, _| Box::pin(async { CandidateAttemptOutcome::BudgetCancelled }),
+                |_, _| Box::pin(async { CandidateAttemptOutcome::BudgetCancelled }),
+            )
+            .await;
+            assert_eq!(s.outcome, crate::context::DialEnd::BudgetCancelled);
+            assert_eq!(s.v6_ssu2_fail, 1);
+            assert_eq!(s.v6_ntcp2_fail, 1);
+        }
+        assert!(ctx.is_transit_dial_backed_off(&peer2));
+        assert!(!ctx.profiles().is_unreachable(&peer2).await);
+    }
+
     /// An IPv4-only host still carries `::1` on its loopback interface, yet `::1`
     /// may admit only loopback IPv6 targets and never public IPv6-only peers that
     /// would fail with `ENETUNREACH` and accrue false penalties.
@@ -1375,6 +1582,128 @@ mod dial_peer_tests {
                 .len(),
             1,
             "a non-loopback IPv6 interface admits public IPv6 NTCP2 targets"
+        );
+    }
+
+    /// Untrusted NetDB RouterInfos advertising loopback, RFC1918 private,
+    /// link-local, CGNAT, unspecified, or IPv4-mapped private endpoints must
+    /// never become outbound dial targets under production `DialFamilyCaps`.
+    #[test]
+    fn dial_candidates_reject_non_routable_and_loopback_targets_in_production() {
+        let (base_ri, _) = dual_transport_ipv6_ri();
+        let prod_caps = DialFamilyCaps {
+            ssu2_v4: true,
+            ssu2_v6: true,
+            tcp_v4: true,
+            tcp_v6: true,
+            tcp_loopback_v4: false,
+            tcp_loopback_v6: false,
+        };
+        for hostile_host in [
+            "127.0.0.1",
+            "::1",
+            "10.0.0.5",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+        ] {
+            let mut ri = base_ri.clone();
+            for a in ri.addresses.iter_mut() {
+                a.options.insert("host".into(), hostile_host.into());
+            }
+            let cands = collect_dial_candidates(&ri, prod_caps);
+            assert!(
+                cands.ssu2.is_empty(),
+                "SSU2 must reject hostile host {hostile_host}"
+            );
+            assert!(
+                cands.ntcp2.is_empty(),
+                "NTCP2 must reject hostile host {hostile_host}"
+            );
+        }
+
+        // Public IPv4 target is accepted normally.
+        let mut pub_ri = base_ri;
+        for a in pub_ri.addresses.iter_mut() {
+            a.options.insert("host".into(), "93.184.216.34".into());
+        }
+        let ok = collect_dial_candidates(&pub_ri, prod_caps);
+        assert_eq!(ok.ssu2.len(), 1);
+        assert_eq!(ok.ntcp2.len(), 1);
+    }
+
+    /// Happy Eyeballs staggered race: under a short 2 s budget, when the primary
+    /// transport stalls past the 400 ms stagger window, the secondary transport
+    /// starts concurrently, wins without waiting for the primary's timeout, and
+    /// cancels the stalled primary cleanly.
+    #[tokio::test]
+    async fn dial_peer_with_budget_happy_eyeballs_races_secondary_after_stagger() {
+        let ctx = make_ctx();
+        let netdb = NetDb::new();
+        let (ri, peer_key) = dual_transport_ipv6_ri();
+        netdb.insert(crate::test_support::seal(ri)).await;
+
+        let caps = DialFamilyCaps {
+            tcp_v6: true,
+            ssu2_v6: true,
+            ..Default::default()
+        };
+        let budget = crate::context::DialBudget {
+            total_timeout: std::time::Duration::from_millis(2_000),
+            candidate_timeout: std::time::Duration::from_millis(1_800),
+            max_candidates: 2,
+            allow_ssu2: true,
+            second_transport_reserve_ms: 800,
+            ipv6_ssu2_cap_ms: None,
+            ipv6_ntcp2_cap_ms: None,
+        };
+
+        let started = std::time::Instant::now();
+        let summary = dial_peer_with_budget(
+            peer_key,
+            &ctx,
+            &netdb,
+            caps,
+            true, // prefer SSU2 primary
+            budget,
+            |_, _| {
+                // Primary SSU2 hangs for 5 s (would burn the whole 2 s budget sequentially).
+                Box::pin(async {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    CandidateAttemptOutcome::BudgetCancelled
+                })
+            },
+            |_, _| {
+                // Secondary NTCP2 succeeds in 30 ms once staggered race launches it.
+                Box::pin(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    CandidateAttemptOutcome::Succeeded { rtt_ms: 30 }
+                })
+            },
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            summary.outcome,
+            crate::context::DialEnd::Succeeded {
+                rtt_ms: 30,
+                transport: crate::context::DialTransport::Ntcp2,
+                is_v6: true,
+                fallback_used: true,
+            }
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1_200),
+            "Happy Eyeballs must finish shortly after 400 ms stagger, took {elapsed:?}"
         );
     }
 }

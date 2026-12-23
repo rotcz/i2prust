@@ -187,6 +187,17 @@ pub trait TransportHooks: Send + Sync + 'static {
     ) {
         self.on_new_session(peer_key, tx);
     }
+    /// Returns `true` when the hook takes exclusive ownership of the outbound
+    /// channel sender (`tx`) in `on_new_session*`, so dropping the last sender
+    /// closes the NTCP2 data-phase loop and TCP socket immediately instead of
+    /// keeping the session alive until the 120 s idle timeout.
+    fn owns_session_sender(&self) -> bool {
+        false
+    }
+    /// Called once the inbound NTCP2 session's data-phase loop has exited, with
+    /// a `WeakSender` identifying the exact session channel that closed so the
+    /// router can remove its route without touching a newer replacement.
+    fn on_session_closed(&self, _peer_key: [u8; 32], _tx_weak: mpsc::WeakSender<I2npOutbound>) {}
     fn on_inbound(&self, _peer_key: [u8; 32], _msg: I2npMessage, _msg_id: u32, _exp: u64) {}
     /// The peer's RouterInfo was validated in the incoming handshake and the
     /// session is being registered; `addr` is the peer's socket endpoint. The
@@ -520,7 +531,9 @@ pub async fn open_session_with_incoming_probed(
     use tokio::time::timeout;
 
     let (tx_out, mut rx_out) = mpsc::channel::<I2npOutbound>(64);
-    let (tx_in, rx_in) = mpsc::channel::<InboundI2np>(64);
+    // Bounded to 16 slots so a stalled inbound consumer cannot buffer ~4 MiB
+    // of max-size 64 KiB I2NP frames per outbound NTCP2 session.
+    let (tx_in, rx_in) = mpsc::channel::<InboundI2np>(16);
     let backlog = std::sync::Arc::new(SessionBacklog::new());
 
     let canonical_addr = addr
@@ -614,7 +627,7 @@ pub async fn open_session_with_incoming_probed(
             &mut send_mask,
             recv_mask,
             &mut rx_out,
-            Some(tx_in),
+            Some(session::InboundSender::Raw(tx_in)),
             peer_ri_wire,
             Some(our_ri),
             true,

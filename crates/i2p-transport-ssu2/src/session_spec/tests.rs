@@ -593,7 +593,43 @@ mod path_mtu_tests {
         assert_eq!(
             s.next_mtu_ping_target(now - 999 + MTU_SCAN_RECHECK_MS),
             Some(1500),
-            "the re-check probes the full ceiling again"
+            "the first re-check still runs at MTU_SCAN_RECHECK_MS (600 s)"
+        );
+        // Fail the entire second scan with zero MTU gain -> next re-check backs
+        // off to 3 * MTU_SCAN_RECHECK_MS (30 min), and after a third fruitless
+        // scan to MTU_SCAN_RECHECK_MAX_MS (60 min).
+        let mut t2 = now - 999 + MTU_SCAN_RECHECK_MS;
+        while let Some(target) = s.next_mtu_ping_target(t2) {
+            let (pkt, _) = s.build_mtu_ping(target, t2).expect("ping");
+            assert_eq!(s.probe_refused(pkt, t2 + 1), ProbeLoss::Unreachable(target));
+            t2 += 1_000;
+        }
+        let done2 = t2 - 999;
+        assert!(
+            s.next_mtu_ping_target(done2 + MTU_SCAN_RECHECK_MS).is_none(),
+            "second fruitless scan must back off beyond 600 s"
+        );
+        assert!(
+            s.next_mtu_ping_target(done2 + 3 * MTU_SCAN_RECHECK_MS - 1).is_none(),
+            "second fruitless scan waits full 3x interval"
+        );
+        assert_eq!(
+            s.next_mtu_ping_target(done2 + 3 * MTU_SCAN_RECHECK_MS),
+            Some(1500),
+            "re-arms at 3x interval"
+        );
+        // Fail the third scan -> caps at MTU_SCAN_RECHECK_MAX_MS (60 min).
+        let mut t3 = done2 + 3 * MTU_SCAN_RECHECK_MS;
+        while let Some(target) = s.next_mtu_ping_target(t3) {
+            let (pkt, _) = s.build_mtu_ping(target, t3).expect("ping");
+            assert_eq!(s.probe_refused(pkt, t3 + 1), ProbeLoss::Unreachable(target));
+            t3 += 1_000;
+        }
+        let done3 = t3 - 999;
+        assert!(s.next_mtu_ping_target(done3 + MTU_SCAN_RECHECK_MAX_MS - 1).is_none());
+        assert_eq!(
+            s.next_mtu_ping_target(done3 + MTU_SCAN_RECHECK_MAX_MS),
+            Some(1500)
         );
     }
 

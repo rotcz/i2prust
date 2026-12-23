@@ -238,6 +238,9 @@ pub const MTU_PING_MAX_SILENT: u8 = 3;
 /// be discovered again; RFC 8899 names this `PMTU_RAISE_TIMER` and sets it to
 /// 600 s.
 pub const MTU_SCAN_RECHECK_MS: u64 = 600_000;
+/// Upper bound on exponential backoff between repeat MTU re-scans when
+/// consecutive completed scans fail to raise `data_mtu` (60 minutes).
+pub const MTU_SCAN_RECHECK_MAX_MS: u64 = 3_600_000;
 /// The wire size of a DateTime block, laid out as `[1][size = 4][ts BE]`.
 const DATETIME_BLOCK_LEN: usize = 7;
 /// The smallest Ack block, laid out as `[12][size = 5][ackThrough][acnt]`.
@@ -467,6 +470,12 @@ pub struct SpecSession {
     /// When the scan completed, on the monotonic clock in milliseconds, with `0`
     /// meaning unknown and no re-check.
     scan_done_ms: u64,
+    /// `data_mtu` recorded at the start of the active scan pass so `finish_scan`
+    /// can distinguish a scan that raised the working MTU from a fruitless repeat.
+    scan_start_mtu: usize,
+    /// Number of consecutive completed scans that failed to raise `data_mtu`;
+    /// drives exponential backoff of `MTU_SCAN_RECHECK_MS` (10 -> 30 -> 60 min).
+    scan_zero_gain_streak: u8,
     /// A completed scan holds a proven floor that its owner has not consumed yet
     /// (uplink consensus).
     scan_report: bool,
@@ -758,6 +767,8 @@ impl SpecSession {
             prior_silent_fail: 0,
             scan_completed: false,
             scan_done_ms: 0,
+            scan_start_mtu: 0,
+            scan_zero_gain_streak: 0,
             scan_report: false,
             scan_origin_mtu: 0,
             full_base_scan: false,
@@ -879,6 +890,8 @@ impl SpecSession {
             prior_silent_fail: 0,
             scan_completed: false,
             scan_done_ms: 0,
+            scan_start_mtu: 0,
+            scan_zero_gain_streak: 0,
             scan_report: false,
             scan_origin_mtu: 0,
             full_base_scan: false,
@@ -982,6 +995,8 @@ impl SpecSession {
             self.scan_started = false;
             self.scan_completed = false;
             self.scan_done_ms = 0;
+            self.scan_start_mtu = 0;
+            self.scan_zero_gain_streak = 0;
             self.scan_report = false;
             self.probe_tries = 0;
             self.probe_silent = 0;
@@ -1353,6 +1368,8 @@ impl SpecSession {
         self.prior_silent_fail = 0;
         self.scan_completed = false;
         self.scan_done_ms = 0;
+        self.scan_start_mtu = 0;
+        self.scan_zero_gain_streak = 0;
         self.scan_report = false;
         self.scan_origin_mtu = 0;
         self.full_base_scan = false;
@@ -1382,6 +1399,7 @@ impl SpecSession {
         self.scan_started = false;
         self.scan_completed = false;
         self.scan_done_ms = 0;
+        self.scan_start_mtu = self.data_mtu;
         self.scan_report = false;
         self.scan_target = 0;
         self.probe_tries = 0;
@@ -1420,11 +1438,22 @@ impl SpecSession {
 
     /// Restarts a completed scan once the re-check interval has elapsed and the
     /// working MTU still lies below the ceiling, since the path may have improved.
+    ///
+    /// Consecutive scans that yield zero MTU improvement back off exponentially
+    /// (`600 s -> 1800 s -> 3600 s`) so 1280-only peers do not burn the global
+    /// probe budget every ten minutes indefinitely.
     fn rearm_scan_if_due(&mut self, now_ms: u64) {
         if !self.scan_completed || self.scan_done_ms == 0 || self.data_mtu >= self.large_mtu {
             return;
         }
-        if now_ms.saturating_sub(self.scan_done_ms) < MTU_SCAN_RECHECK_MS {
+        let recheck_ms = match self.scan_zero_gain_streak {
+            0 | 1 => MTU_SCAN_RECHECK_MS,
+            2 => MTU_SCAN_RECHECK_MS
+                .saturating_mul(3)
+                .min(MTU_SCAN_RECHECK_MAX_MS),
+            _ => MTU_SCAN_RECHECK_MAX_MS,
+        };
+        if now_ms.saturating_sub(self.scan_done_ms) < recheck_ms {
             return;
         }
         self.scan_origin_mtu = self.large_mtu;
@@ -1434,6 +1463,7 @@ impl SpecSession {
         self.scan_started = false;
         self.scan_completed = false;
         self.scan_done_ms = 0;
+        self.scan_start_mtu = self.data_mtu;
         self.scan_report = false;
         self.scan_target = 0;
         self.probe_tries = 0;
@@ -1519,6 +1549,13 @@ impl SpecSession {
         self.scan_paused_silent = false;
         self.silent_paused_target = 0;
         self.prior_silent_fail = 0;
+        if now_ms != 0 && self.scan_started {
+            if self.data_mtu > self.scan_start_mtu {
+                self.scan_zero_gain_streak = 0;
+            } else {
+                self.scan_zero_gain_streak = self.scan_zero_gain_streak.saturating_add(1);
+            }
+        }
         // A scan that measured the path reports its proven floor once, whereas a
         // peer-silence abort (`now_ms == 0`) or a scan that never rose above the
         // protocol minimum proves nothing.
@@ -1848,6 +1885,8 @@ impl SpecSession {
         self.scan_started = false;
         self.scan_completed = false;
         self.scan_done_ms = 0;
+        self.scan_start_mtu = self.data_mtu;
+        self.scan_zero_gain_streak = 0;
         self.scan_report = false;
         self.probe_tries = 0;
         self.probe_silent = 0;

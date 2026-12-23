@@ -1751,3 +1751,130 @@ async fn concurrent_stores_of_distinct_sets_all_land() {
     }
     assert_eq!(db.leaseset_count().await, 16);
 }
+
+/// O(log n) eviction index keeps floodfills ahead of older plain routers,
+/// stays synchronized across timestamp updates/removals, and `remove_no_decode`
+/// removes entries without decoding.
+#[tokio::test]
+async fn router_cap_btree_evicts_oldest_plain_first_and_stays_in_sync() {
+    let db = NetDb::new();
+    db.set_max_routers(3).await;
+    let base_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+        - 60_000;
+
+    let mut ff_old = make_ri(1, "198.51.100.1", 9001);
+    ff_old.properties.insert("caps".into(), "fX".into());
+    ff_old.timestamp = base_ts;
+
+    let mut plain_old = make_ri(2, "198.51.100.2", 9002);
+    plain_old.timestamp = base_ts + 1_000;
+    let mut plain_mid = make_ri(3, "198.51.100.3", 9003);
+    plain_mid.timestamp = base_ts + 2_000;
+    let mut plain_new = make_ri(4, "198.51.100.4", 9004);
+    plain_new.timestamp = base_ts + 3_000;
+
+    let ff_hash = *ff_old.identity.ident_hash();
+    let old_hash = *plain_old.identity.ident_hash();
+    let mid_hash = *plain_mid.identity.ident_hash();
+    let new_hash = *plain_new.identity.ident_hash();
+
+    db.insert(seal_test(ff_old, 1)).await;
+    db.insert(seal_test(plain_old, 2)).await;
+    db.insert(seal_test(plain_mid, 3)).await;
+    assert_eq!(db.count().await, 3);
+
+    // Inserting a 4th router must evict `plain_old` even though `ff_old` is older.
+    db.insert(seal_test(plain_new, 4)).await;
+    assert_eq!(db.count().await, 3);
+    assert!(db.contains_router(&ff_hash).await);
+    assert!(!db.contains_router(&old_hash).await);
+    assert!(db.contains_router(&mid_hash).await);
+    assert!(db.contains_router(&new_hash).await);
+
+    // `remove_no_decode` drops an entry and returns false on a second removal.
+    assert!(db.remove_no_decode(&mid_hash).await);
+    assert!(!db.remove_no_decode(&mid_hash).await);
+    assert_eq!(db.count().await, 2);
+}
+
+/// Bounded top-k `closest_non_floodfill` and `closest_floodfill_hashes` match
+/// the legacy full-Vec selection identically without allocating all keys.
+#[tokio::test]
+async fn closest_non_floodfill_and_floodfill_hashes_match_reference_selection() {
+    let db = NetDb::new();
+    let mut own_hash = [0u8; 32];
+    for seed in 1u8..=12 {
+        let mut ri = make_ri(seed, &format!("198.51.100.{seed}"), 9000 + u16::from(seed));
+        if seed % 3 == 0 {
+            ri.properties.insert("caps".into(), "fX".into());
+        }
+        if seed == 1 {
+            own_hash = *ri.identity.ident_hash();
+        }
+        db.insert(seal_test(ri, seed)).await;
+    }
+
+    let target = [0x42u8; 32];
+    let mut excluded = std::collections::HashSet::new();
+    let all_plain = db.exploratory_candidates(&own_hash, &excluded).await;
+    if let Some(&first) = all_plain.first() {
+        excluded.insert(first);
+    }
+    let expected_plain = floodfill::find_closest(
+        &target,
+        &db.exploratory_candidates(&own_hash, &excluded).await,
+        4,
+    );
+    let actual_plain = db
+        .closest_non_floodfill(&target, 4, &own_hash, &excluded)
+        .await;
+    assert_eq!(actual_plain, expected_plain);
+
+    let expected_ff: Vec<[u8; 32]> = db
+        .closest_floodfills(&target, 3)
+        .await
+        .into_iter()
+        .map(|ri| *ri.identity.ident_hash())
+        .collect();
+    let actual_ff = db.closest_floodfill_hashes(&target, 3).await;
+    assert_eq!(actual_ff, expected_ff);
+}
+
+/// `stale_router_keys` merges the plain and floodfill timestamp indices in
+/// `O(limit)` and returns oldest-first entries strictly below `cutoff_ms`.
+#[tokio::test]
+async fn stale_router_keys_merges_plain_and_floodfill_oldest_first() {
+    let db = NetDb::new();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let specs: &[(u8, bool, u64)] = &[
+        (1, false, now_ms - 50_000),
+        (2, true, now_ms - 40_000),
+        (3, false, now_ms - 30_000),
+        (4, true, now_ms - 20_000),
+        (5, false, now_ms - 5_000),
+    ];
+    let mut hashes = Vec::new();
+    for &(seed, is_ff, ts) in specs {
+        let mut ri = make_ri(seed, &format!("198.51.100.{seed}"), 9100 + u16::from(seed));
+        ri.timestamp = ts;
+        if is_ff {
+            ri.properties.insert("caps".into(), "fX".into());
+        }
+        hashes.push((*ri.identity.ident_hash(), ts));
+        db.insert(seal_test(ri, seed)).await;
+    }
+
+    let cutoff = now_ms - 10_000;
+    let top3 = db.stale_router_keys(cutoff, 3).await;
+    assert_eq!(top3, vec![hashes[0], hashes[1], hashes[2]]);
+
+    let all_stale = db.stale_router_keys(cutoff, 10).await;
+    assert_eq!(all_stale, vec![hashes[0], hashes[1], hashes[2], hashes[3]]);
+    assert!(db.stale_router_keys(now_ms - 60_000, 5).await.is_empty());
+}

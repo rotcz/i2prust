@@ -1160,7 +1160,13 @@ async fn dial_on_demand_request_channel() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     ctx.set_connect_requester(tx);
     assert!(ctx.request_connect(&peer));
-    assert_eq!(rx.recv().await, Some(peer));
+    assert_eq!(
+        rx.recv().await,
+        Some(DialRequest {
+            peer,
+            class: DialClass::Local
+        })
+    );
 
     // A dropped receiver is reported as a failure rather than a panic.
     drop(rx);
@@ -1902,7 +1908,7 @@ fn purge_expired_pending_sends_tracks_transit_sweep_only_when_diag_enabled() {
             .pending_transit_sends
             .lock()
             .unwrap()
-            .insert(peer_t, vec![(past, mk_msg(1)), (future, mk_msg(2))]);
+            .insert(peer_t, vec![(past, mk_msg(1), None), (future, mk_msg(2), None)]);
     }
     assert_eq!(ctx.purge_expired_pending_sends(), 1);
     assert_eq!(ctx.transit_pending_stats().expired_on_sweep, 0);
@@ -1915,7 +1921,11 @@ fn purge_expired_pending_sends_tracks_transit_sweep_only_when_diag_enabled() {
     {
         ctx.inner.pending_transit_sends.lock().unwrap().insert(
             peer_t,
-            vec![(past, mk_msg(1)), (past, mk_msg(2)), (future, mk_msg(3))],
+            vec![
+                (past, mk_msg(1), None),
+                (past, mk_msg(2), None),
+                (future, mk_msg(3), None),
+            ],
         );
         ctx.inner
             .pending_sends
@@ -1995,3 +2005,172 @@ async fn register_session_and_queue_transit_both_orderings_deliver_without_dupli
         "expired transit message must not be delivered via late session flush"
     );
 }
+
+#[tokio::test]
+async fn local_flush_pending_if_session_ready_closes_toctou_and_keeps_counts_exact() {
+    let ctx = make_context();
+    let peer = [0xE1u8; 32];
+    let (tx, mut rx) = mpsc::channel::<I2npOutbound>(8);
+
+    assert!(ctx.queue_i2np(peer, outbound(b"local-1")));
+    assert_eq!(ctx.dial_queue_current(), 1);
+    assert!(ctx.pending_deadline_bounds(&peer, DialClass::Local).is_some());
+    assert!(!ctx.flush_pending_if_session_ready(&peer).await);
+
+    // Register session then queue a second message simulating the race window.
+    ctx.register_session(peer, tx).await;
+    assert!(rx.try_recv().is_ok());
+    assert_eq!(ctx.dial_queue_current(), 0);
+
+    assert!(ctx.queue_i2np(peer, outbound(b"local-2")));
+    assert_eq!(ctx.dial_queue_current(), 1);
+    assert!(ctx.flush_pending_if_session_ready(&peer).await);
+    assert!(rx.try_recv().is_ok());
+    assert_eq!(ctx.dial_queue_current(), 0);
+    assert!(ctx.pending_deadline_bounds(&peer, DialClass::Local).is_none());
+}
+
+#[tokio::test]
+async fn dial_soft_backoff_tracks_budget_cancel_streak_and_no_candidate_without_touching_profiles() {
+    let ctx = make_context();
+    let peer_bc = [0xF1u8; 32];
+    let peer_nc = [0xF2u8; 32];
+
+    // 1..2 consecutive BudgetCancelled do NOT trigger backoff yet; 3rd does.
+    assert!(!ctx.is_transit_dial_backed_off(&peer_bc));
+    ctx.note_dial_budget_cancelled(&peer_bc);
+    assert!(!ctx.is_transit_dial_backed_off(&peer_bc));
+    ctx.note_dial_budget_cancelled(&peer_bc);
+    assert!(!ctx.is_transit_dial_backed_off(&peer_bc));
+    ctx.note_dial_budget_cancelled(&peer_bc);
+    assert!(ctx.is_transit_dial_backed_off(&peer_bc));
+    assert!(
+        !ctx.profiles().is_unreachable(&peer_bc).await,
+        "soft transit backoff must never mutate PeerProfiles::is_unreachable"
+    );
+
+    // No-candidate immediately sets transit backoff without touching PeerProfiles.
+    ctx.note_dial_no_candidate(&peer_nc);
+    assert!(ctx.is_transit_dial_backed_off(&peer_nc));
+    assert!(!ctx.profiles().is_unreachable(&peer_nc).await);
+
+    // Registering a live session clears soft backoff immediately.
+    let (tx, _rx) = mpsc::channel::<I2npOutbound>(4);
+    ctx.register_session(peer_bc, tx).await;
+    assert!(!ctx.is_transit_dial_backed_off(&peer_bc));
+
+    // Fresh RouterInfo notification (`clear_dial_soft_backoff`) clears `no_candidate`.
+    ctx.clear_dial_soft_backoff(&peer_nc);
+    assert!(!ctx.is_transit_dial_backed_off(&peer_nc));
+}
+
+#[tokio::test]
+async fn active_ssu2_peers_filters_by_transport_and_batch_profile_lookup_matches() {
+    let ctx = make_context();
+    let p_ssu2 = [0xA1u8; 32];
+    let p_ntcp2 = [0xA2u8; 32];
+    let (tx1, _rx1) = mpsc::channel::<I2npOutbound>(4);
+    let (tx2, _rx2) = mpsc::channel::<I2npOutbound>(4);
+    ctx.note_session(p_ssu2, SessionMeta::new(SessionTransport::Ssu2, true));
+    ctx.register_session(p_ssu2, tx1).await;
+    ctx.note_session(p_ntcp2, SessionMeta::new(SessionTransport::Ntcp2, true));
+    ctx.register_session(p_ntcp2, tx2).await;
+
+    let ssu2_only = ctx.active_ssu2_peers();
+    assert_eq!(ssu2_only, vec![p_ssu2]);
+
+    ctx.profiles().record_bytes_sent(&p_ssu2, 128).await;
+    let batch = ctx.profiles().last_traffic_secs_batch(&[p_ssu2, p_ntcp2]).await;
+    assert_eq!(batch.len(), 2);
+    assert!(batch[0].1 > 0);
+    assert_eq!(batch[1].1, 0);
+}
+
+#[tokio::test]
+async fn session_activity_and_close_ntcp2_session_feed_reaper_candidates() {
+    let ctx = make_context();
+    let p_ntcp2 = [0xC1u8; 32];
+    let p_ssu2 = [0xC2u8; 32];
+    let (tx_n, mut rx_n) = mpsc::channel::<I2npOutbound>(8);
+    let (tx_s, _rx_s) = mpsc::channel::<I2npOutbound>(8);
+
+    ctx.note_session(p_ntcp2, SessionMeta::new(SessionTransport::Ntcp2, true));
+    ctx.register_session(p_ntcp2, tx_n).await;
+    ctx.note_session(p_ssu2, SessionMeta::new(SessionTransport::Ssu2, false));
+    ctx.register_session(p_ssu2, tx_s).await;
+
+    // Outbound send + inbound activity update lock-free counters without touching PeerProfiles.
+    ctx.send_i2np_owned(&p_ntcp2, outbound(b"hello-ntcp2"), SendClass::Local)
+        .await
+        .expect("send over NTCP2");
+    assert!(rx_n.try_recv().is_ok());
+    ctx.note_session_activity(&p_ntcp2, 2, 2048);
+
+    let mut pinned = std::collections::HashSet::new();
+    pinned.insert(p_ssu2);
+    let mut transit_counts = HashMap::new();
+    transit_counts.insert(p_ntcp2, 3u32);
+
+    let (cands, ntcp2_count) = ctx.session_reaper_candidates(&pinned, &transit_counts);
+    assert_eq!(ntcp2_count, 1);
+    assert_eq!(cands.len(), 2);
+
+    let cn = cands.iter().find(|c| c.peer == p_ntcp2).expect("ntcp2 candidate");
+    assert_eq!(cn.transport, SessionTransport::Ntcp2);
+    assert!(cn.outbound);
+    assert_eq!(cn.msg_count, 3);
+    assert!(cn.bytes_total >= 2048);
+    assert_eq!(cn.transit_tunnels, 3);
+    assert!(!cn.is_pinned);
+
+    let cs = cands.iter().find(|c| c.peer == p_ssu2).expect("ssu2 candidate");
+    assert_eq!(cs.transport, SessionTransport::Ssu2);
+    assert!(cs.is_pinned);
+
+    // `close_ntcp2_session` removes NTCP2 (closing its channel so the task terminates cleanly)
+    // and never touches an SSU2 session.
+    assert!(!ctx.close_ntcp2_session(&p_ssu2));
+    assert!(ctx.has_session(&p_ssu2).await);
+    assert!(ctx.close_ntcp2_session(&p_ntcp2));
+    assert!(!ctx.has_session(&p_ntcp2).await);
+    assert!(
+        rx_n.recv().await.is_none(),
+        "closing NTCP2 route must drop its sender to trigger clean Termination"
+    );
+
+    // Congestion feedback getter/setter stays lock-free and independent of diagnostics.
+    ctx.set_session_pool_congestion_pct(84);
+    assert_eq!(ctx.session_pool_congestion_pct(), 84);
+}
+
+#[tokio::test]
+async fn send_i2np_best_effort_bounds_stalled_peer_wait_to_control_timeout() {
+    let ctx = make_context();
+    let peer = [0x66u8; 32];
+    let (tx, _rx) = tokio::sync::mpsc::channel::<I2npOutbound>(1);
+    // Fill the single slot so any further send must wait on `tx.reserve()`.
+    tx.try_send(I2npOutbound::Auto(i2p_i2np::msg::I2npMessage {
+        msg_type: i2p_i2np::msg::I2npMessageType::DeliveryStatus,
+        payload: vec![0u8; 12],
+    }))
+    .unwrap();
+    ctx.register_session(peer, tx).await;
+
+    let started = std::time::Instant::now();
+    let res = ctx
+        .send_i2np_best_effort(
+            &peer,
+            I2npOutbound::Auto(i2p_i2np::msg::I2npMessage {
+                msg_type: i2p_i2np::msg::I2npMessageType::DeliveryStatus,
+                payload: vec![1u8; 12],
+            }),
+        )
+        .await;
+    let elapsed = started.elapsed();
+    assert!(res.is_err(), "stalled peer must time out best-effort send");
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "best-effort timeout must stay well below 10 s SESSION_SEND_TIMEOUT (got {elapsed:?})"
+    );
+}
+

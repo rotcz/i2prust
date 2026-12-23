@@ -165,7 +165,8 @@ fn msg1_to_4_decisions_with_signatures() {
     let alice_sk = SigningKey::from_bytes(&[0x11; 32]);
     let charlie_sk = SigningKey::from_bytes(&[0x71; 32]);
     let nonce = 0xAABBCCDDu32;
-    let endpoint = address_data(v4(0x1234));
+    let public_ep: SocketAddr = "93.184.216.7:4660".parse().unwrap();
+    let endpoint = address_data(public_ep);
 
     // First, Alice builds message 1 with her nonce and endpoint.
     let prefix = peer_test_prefix(2, nonce, 0x090A0B0C, &endpoint);
@@ -215,7 +216,42 @@ fn msg1_to_4_decisions_with_signatures() {
     );
     assert_eq!(decision.code, PEER_TEST_CODE_ACCEPT);
     assert_eq!(decision.nonce, nonce);
-    assert_eq!(decision.endpoint, Some(v4(0x1234)));
+    assert_eq!(decision.endpoint, Some(public_ep));
+
+    // Reserved/loopback/private/v4-mapped endpoints must be rejected by Charlie
+    // with UnsupportedAddress to prevent blind UDP SSRF/reflection.
+    for evil_ep in [
+        "127.0.0.1:53",
+        "192.168.1.1:1900",
+        "10.0.0.1:2082",
+        "[::1]:53",
+        "[::ffff:127.0.0.1]:53",
+    ] {
+        let ep: SocketAddr = evil_ep.parse().unwrap();
+        let ep_bytes = address_data(ep);
+        let p = peer_test_prefix(2, nonce, 0x090A0B0C, &ep_bytes);
+        let s = sign_bytes(&alice_sk, &peer_test_validate_data1(&bob_hash, &p));
+        let mut d = p;
+        d.extend_from_slice(&s);
+        let ev_bad = PeerTestEvent {
+            msg: 2,
+            code: PEER_TEST_CODE_ACCEPT,
+            router_hash: Some(alice_hash),
+            data: d,
+        };
+        let dec = charlie_decide_msg2(
+            &ev_bad,
+            &bob_hash,
+            Some(&alice_sk.verifying_key().to_bytes()),
+            true,
+            false,
+        );
+        assert_eq!(
+            dec.code, PEER_TEST_CODE_CHARLIE_UNSUPPORTED_ADDRESS,
+            "must reject non-routable PeerTest endpoint {evil_ep}"
+        );
+        assert!(dec.endpoint.is_none());
+    }
 
     // A wrong Alice key yields a signature failure.
     let bad = charlie_decide_msg2(
@@ -266,7 +302,7 @@ fn msg1_to_4_decisions_with_signatures() {
         Some(&charlie_sk.verifying_key().to_bytes()),
     );
     assert_eq!(d.code, PEER_TEST_CODE_ACCEPT);
-    assert_eq!(d.endpoint, Some(v4(0x1234)));
+    assert_eq!(d.endpoint, Some(public_ep));
 
     // A wrong Bob hash yields a signature failure.
     let d = alice_decide_msg4(

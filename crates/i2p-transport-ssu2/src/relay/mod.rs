@@ -112,7 +112,7 @@ pub fn verify_relay_request_signature(
 
 /// Charlie's decision on a RelayIntro, together with the response code it
 /// selects; `alice_vk` is `None` when Alice's router is unknown.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum CharlieIntroOutcome {
     /// The signature and endpoint are valid, and Alice is reachable at `endpoint`.
     Accept { endpoint: SocketAddr },
@@ -127,6 +127,27 @@ pub fn charlie_intro_outcome(
     alice_vk: Option<&[u8; 32]>,
     addr_supported: bool,
 ) -> CharlieIntroOutcome {
+    charlie_intro_outcome_with_policy(
+        intro,
+        bob_hash,
+        charlie_hash,
+        alice_vk,
+        addr_supported,
+        true,
+    )
+}
+
+/// Like [`charlie_intro_outcome`], with an explicit `check_reserved` toggle for
+/// loopback-only transport integration tests. Production callers must use
+/// [`charlie_intro_outcome`] (`check_reserved = true`).
+pub fn charlie_intro_outcome_with_policy(
+    intro: &RelayIntroEvent,
+    bob_hash: &[u8; 32],
+    charlie_hash: &[u8; 32],
+    alice_vk: Option<&[u8; 32]>,
+    addr_supported: bool,
+    check_reserved: bool,
+) -> CharlieIntroOutcome {
     let Some(vk) = alice_vk else {
         return CharlieIntroOutcome::Reject(RELAY_RESPONSE_CHARLIE_ALICE_IS_UNKNOWN);
     };
@@ -134,11 +155,13 @@ pub fn charlie_intro_outcome(
         return CharlieIntroOutcome::Reject(RELAY_RESPONSE_CHARLIE_SIGNATURE_FAILURE);
     }
     let asz = intro.data[13] as usize;
-    let endpoint = match parse_address_data(&intro.data[14..14 + asz]) {
+    let endpoint = match parse_address_data(&intro.data[14..14 + asz])
+        .map(i2p_core::net::canonical_sockaddr)
+    {
         Some(ep) if !ep.ip().is_unspecified() && ep.port() != 0 => ep,
-        _ => return CharlieIntroOutcome::Reject(RELAY_RESPONSE_CHARLIE_ALICE_IS_UNKNOWN),
+        _ => return CharlieIntroOutcome::Reject(RELAY_RESPONSE_CHARLIE_UNSUPPORTED_ADDRESS),
     };
-    if !addr_supported {
+    if !addr_supported || (check_reserved && i2p_core::net::is_reserved_range(&endpoint)) {
         return CharlieIntroOutcome::Reject(RELAY_RESPONSE_CHARLIE_UNSUPPORTED_ADDRESS);
     }
     CharlieIntroOutcome::Accept { endpoint }
@@ -177,6 +200,18 @@ pub fn alice_relay_outcome(
     bob_hash: &[u8; 32],
     charlie_vk: &[u8; 32],
 ) -> AliceRelayOutcome {
+    alice_relay_outcome_with_policy(resp, bob_hash, charlie_vk, true)
+}
+
+/// Like [`alice_relay_outcome`], with an explicit `check_reserved` toggle for
+/// loopback-only transport integration tests. Production callers must use
+/// [`alice_relay_outcome`] (`check_reserved = true`).
+pub fn alice_relay_outcome_with_policy(
+    resp: &RelayResponseEvent,
+    bob_hash: &[u8; 32],
+    charlie_vk: &[u8; 32],
+    check_reserved: bool,
+) -> AliceRelayOutcome {
     if resp.code != RELAY_RESPONSE_ACCEPT {
         return AliceRelayOutcome::Rejected(resp.code);
     }
@@ -186,9 +221,15 @@ pub fn alice_relay_outcome(
     if !verify_relay_response_signature(charlie_vk, bob_hash, resp) {
         return AliceRelayOutcome::Invalid;
     }
-    match parse_address_data(&resp.endpoint) {
-        Some(endpoint) => AliceRelayOutcome::Accepted { endpoint, token },
-        None => AliceRelayOutcome::Invalid,
+    match parse_address_data(&resp.endpoint).map(i2p_core::net::canonical_sockaddr) {
+        Some(endpoint)
+            if endpoint.port() != 0
+                && !endpoint.ip().is_unspecified()
+                && (!check_reserved || !i2p_core::net::is_reserved_range(&endpoint)) =>
+        {
+            AliceRelayOutcome::Accepted { endpoint, token }
+        }
+        _ => AliceRelayOutcome::Invalid,
     }
 }
 

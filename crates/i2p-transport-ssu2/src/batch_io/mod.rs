@@ -25,6 +25,27 @@ pub(crate) const UDP_BATCH_SIZE: usize = 32;
 /// The buffer size for one received UDP datagram, matching the SSU2 maximum MTU.
 pub(crate) const UDP_MAX_DGRAM: usize = 1500;
 
+/// Persistent scratch storage reused across [`try_recv_batch`] calls so that
+/// Linux `recvmmsg(2)` keeps the `UDP_BATCH_SIZE - n` untouched slot buffers
+/// between wakeups without zero-filling or reallocating them.
+pub(crate) struct RecvBatchScratch {
+    #[cfg(target_os = "linux")]
+    pub(super) bufs: Vec<Vec<u8>>,
+    #[cfg(not(target_os = "linux"))]
+    pub(super) buf: [u8; UDP_MAX_DGRAM],
+}
+
+impl RecvBatchScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            bufs: Vec::with_capacity(UDP_BATCH_SIZE),
+            #[cfg(not(target_os = "linux"))]
+            buf: [0u8; UDP_MAX_DGRAM],
+        }
+    }
+}
+
 /// Pops a reusable buffer from `pool_rx`, or allocates a fresh `UDP_MAX_DGRAM`
 /// buffer when the pool is empty.
 #[inline]
@@ -53,14 +74,15 @@ pub(crate) fn try_recv_batch(
     sock: &UdpSocket,
     out: &mut Vec<(Vec<u8>, SocketAddr)>,
     pool_rx: &mut mpsc::Receiver<Vec<u8>>,
+    scratch: &mut RecvBatchScratch,
 ) -> io::Result<usize> {
     #[cfg(target_os = "linux")]
     {
-        platform::try_recv_batch_mmsg(sock, out, pool_rx)
+        platform::try_recv_batch_mmsg(sock, out, pool_rx, scratch)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        try_recv_batch_loop(sock, out, pool_rx)
+        try_recv_batch_loop(sock, out, pool_rx, &mut scratch.buf)
     }
 }
 
@@ -71,9 +93,10 @@ pub(crate) async fn recv_batch(
     out: &mut Vec<(Vec<u8>, SocketAddr)>,
     pool_rx: &mut mpsc::Receiver<Vec<u8>>,
 ) -> io::Result<usize> {
+    let mut scratch = RecvBatchScratch::new();
     loop {
         sock.readable().await?;
-        let n = try_recv_batch(sock, out, pool_rx)?;
+        let n = try_recv_batch(sock, out, pool_rx, &mut scratch)?;
         if n > 0 {
             return Ok(n);
         }
@@ -84,11 +107,11 @@ pub(super) fn try_recv_batch_loop(
     sock: &UdpSocket,
     out: &mut Vec<(Vec<u8>, SocketAddr)>,
     pool_rx: &mut mpsc::Receiver<Vec<u8>>,
+    scratch: &mut [u8; UDP_MAX_DGRAM],
 ) -> io::Result<usize> {
     let mut received = 0usize;
-    let mut scratch = [0u8; UDP_MAX_DGRAM];
     while received < UDP_BATCH_SIZE {
-        match sock.try_recv_from(&mut scratch) {
+        match sock.try_recv_from(scratch) {
             Ok((n, addr)) => {
                 let mut v = take_buf(pool_rx);
                 v.extend_from_slice(&scratch[..n]);

@@ -203,6 +203,21 @@ struct PtState {
     created: u64,
 }
 
+/// Returns the canonical `SocketAddr` only when it is a publicly routable
+/// non-zero endpoint (rejecting loopback, private RFC1918, link-local, CGNAT,
+/// multicast, unspecified, and reserved ranges, including IPv4-mapped IPv6).
+fn public_ssu2_endpoint(ep: SocketAddr) -> Option<SocketAddr> {
+    let ep = i2p_core::net::canonical_sockaddr(ep);
+    if ep.port() == 0
+        || ep.ip().is_unspecified()
+        || i2p_transport_ssu2::transport::is_reserved_range(&ep)
+        || !i2p_core::router_info::is_globally_routable_host(&ep.ip().to_string())
+    {
+        return None;
+    }
+    Some(ep)
+}
+
 /// Handle to the running SSU2 transport. Cloning it is cheap, and it is shared
 /// with the session establisher for outbound dialing.
 #[derive(Clone)]
@@ -492,7 +507,36 @@ pub async fn spawn(
     Ok(handle)
 }
 
+/// Categorized outcome of [`Ssu2Handle::dial_with_timeout`] so callers can
+/// distinguish a local half-open cap or a local timeout from a remote failure
+/// without parsing error strings.
+#[derive(Debug)]
+pub enum Ssu2DialError {
+    HalfOpenLimitReached(usize),
+    HandshakeTimeout,
+    Failed(anyhow::Error),
+}
+
+impl std::fmt::Display for Ssu2DialError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HalfOpenLimitReached(limit) => {
+                write!(f, "SSU2 half-open session limit reached ({limit})")
+            }
+            Self::HandshakeTimeout => write!(f, "SSU2 handshake timeout"),
+            Self::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for Ssu2DialError {}
+
 impl Ssu2Handle {
+    /// Returns `(outbound_half_open, effective_half_open_limit)` from the live SSU2 engine.
+    pub fn outbound_half_open_stats(&self) -> (usize, usize) {
+        self.spec.outbound_half_open_stats()
+    }
+
     /// Re-applies live engine tuning from a possibly changed configuration
     /// (`ssu2_idle_timeout_secs`, `ssu2_token_max_age_secs`,
     /// `ssu2_half_open_limit`). The web console settings form uses this path.
@@ -722,6 +766,149 @@ impl Ssu2Handle {
     ///
     /// `peer_static` is the `s` option address (X25519), `peer_intro` the `i` option
     /// intro key, and `peer_ident_hash` the peer's RouterHash, the identity used for
+    /// Initiates an outbound SSU2 session using a caller-specified handshake timeout
+    /// (clamped to [`HANDSHAKE_TIMEOUT`]).
+    ///
+    /// Returns `Ok(handshake_rtt_ms)` measuring strictly the network handshake phase
+    /// (excluding session registration and pending-buffer flush). On timeout or future
+    /// cancellation before establishment, pending handshake state, watchers, and
+    /// half-open accounting are cleaned up safely.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dial_with_timeout(
+        &self,
+        addr: SocketAddr,
+        peer_static: [u8; 32],
+        peer_intro: [u8; 32],
+        peer_ident_hash: [u8; 32],
+        peer_mtu: Option<u16>,
+        pq_version: u8,
+        fallback_pq512: bool,
+        candidate_timeout: Duration,
+    ) -> std::result::Result<u64, Ssu2DialError> {
+        struct PendingDialAbortGuard {
+            spec: SpecUdp,
+            conn_id: u64,
+            armed: bool,
+        }
+        impl Drop for PendingDialAbortGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let spec = self.spec.clone();
+                    let conn_id = self.conn_id;
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        rt.spawn(async move {
+                            let _ = spec.abort_pending_handshake(conn_id).await;
+                        });
+                    }
+                }
+            }
+        }
+
+        let dial_start = std::time::Instant::now();
+        let conn_id = match self
+            .spec
+            .connect_with_mtu_and_version_fallback(
+                addr,
+                x25519_dalek::PublicKey::from(peer_static),
+                peer_intro,
+                peer_ident_hash,
+                peer_mtu,
+                pq_version,
+                fallback_pq512,
+            )
+            .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                if let Some(lim) =
+                    e.downcast_ref::<i2p_transport_ssu2::transport::HalfOpenLimitReached>()
+                {
+                    return Err(Ssu2DialError::HalfOpenLimitReached(lim.limit));
+                }
+                return Err(Ssu2DialError::Failed(e.context("session request failed")));
+            }
+        };
+
+        let mut abort_guard = PendingDialAbortGuard {
+            spec: self.spec.clone(),
+            conn_id,
+            armed: true,
+        };
+
+        let capped_timeout = candidate_timeout.min(HANDSHAKE_TIMEOUT).max(Duration::from_millis(1));
+        let deadline = tokio::time::Instant::now() + capped_timeout;
+        // Wait for the engine's state broadcast instead of sampling `state()` every
+        // 100 ms; a handshake completes in one RTT, so polling added up to 100 ms
+        // to every dial and woke 10 times per second.
+        let wait_res: std::result::Result<(), Ssu2DialError> =
+            match self.spec.watch_state(conn_id).await {
+                Some(mut events) => loop {
+                    match *events.borrow_and_update() {
+                        SpecState::Established => break Ok(()),
+                        SpecState::Closed => {
+                            break Err(Ssu2DialError::Failed(anyhow!(
+                                "SSU2 handshake aborted (session closed)"
+                            )));
+                        }
+                        _ => {}
+                    }
+                    match tokio::time::timeout_at(deadline, events.changed()).await {
+                        Ok(Ok(())) => continue,
+                        // The watcher channel closed, so fall back to one last read.
+                        Ok(Err(_)) => match self.spec.state(conn_id).await {
+                            Some(SpecState::Established) => break Ok(()),
+                            _ => {
+                                break Err(Ssu2DialError::Failed(anyhow!(
+                                    "SSU2 handshake aborted (session closed)"
+                                )));
+                            }
+                        },
+                        Err(_) => break Err(Ssu2DialError::HandshakeTimeout),
+                    }
+                },
+                None => Err(Ssu2DialError::Failed(anyhow!(
+                    "SSU2 handshake aborted (session closed)"
+                ))),
+            };
+
+        if let Err(err) = wait_res {
+            abort_guard.armed = false;
+            // If the session raced to Established right as our timer fired, keep it
+            // and finish registration instead of tearing down a working session.
+            if !self.spec.abort_pending_handshake(conn_id).await {
+                return Err(err);
+            }
+        } else {
+            abort_guard.armed = false;
+            self.spec.forget_state_watch(conn_id).await;
+        }
+
+        // Capture pure network handshake latency before NetDB/register/flush work.
+        let handshake_rtt_ms = dial_start.elapsed().as_millis() as u64;
+
+        // The peer's RouterInfo must be known before the session is registered, and
+        // the session key is its RouterHash (one peer identifier). The handshake
+        // has already authenticated that hash.
+        if self
+            .netdb
+            .find_by_identity_hash(&peer_ident_hash)
+            .await
+            .is_none()
+        {
+            return Err(Ssu2DialError::Failed(anyhow!(
+                "no RouterInfo for peer ident hash"
+            )));
+        }
+        self.register(conn_id, peer_ident_hash, true).await;
+        if !self.ctx.has_session(&peer_ident_hash).await {
+            return Err(Ssu2DialError::Failed(anyhow!(
+                "SSU2 session registration did not publish a live route"
+            )));
+        }
+        Ok(handshake_rtt_ms)
+    }
+
+    /// Initiates an outbound SSU2 session to `addr` and waits for completion of
     /// the Noise XK handshake. On success the session is registered and its send pump
     /// started.
     #[allow(clippy::too_many_arguments)]
@@ -735,60 +922,19 @@ impl Ssu2Handle {
         pq_version: u8,
         fallback_pq512: bool,
     ) -> anyhow::Result<()> {
-        let conn_id = self
-            .spec
-            .connect_with_mtu_and_version_fallback(
-                addr,
-                x25519_dalek::PublicKey::from(peer_static),
-                peer_intro,
-                peer_ident_hash,
-                peer_mtu,
-                pq_version,
-                fallback_pq512,
-            )
-            .await
-            .map_err(|e| anyhow!("session request failed: {e}"))?;
-
-        let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
-        // Wait for the engine's state broadcast instead of sampling `state()` every
-        // 100 ms; a handshake completes in one RTT, so polling added up to 100 ms
-        // to every dial and woke 10 times per second.
-        match self.spec.watch_state(conn_id).await {
-            Some(mut events) => loop {
-                match *events.borrow_and_update() {
-                    SpecState::Established => break,
-                    SpecState::Closed => {
-                        anyhow::bail!("SSU2 handshake aborted (session closed)")
-                    }
-                    _ => {}
-                }
-                match tokio::time::timeout_at(deadline, events.changed()).await {
-                    Ok(Ok(())) => continue,
-                    // The watcher channel closed, so fall back to one last read.
-                    Ok(Err(_)) => match self.spec.state(conn_id).await {
-                        Some(SpecState::Established) => break,
-                        _ => anyhow::bail!("SSU2 handshake aborted (session closed)"),
-                    },
-                    Err(_) => anyhow::bail!("SSU2 handshake timeout"),
-                }
-            },
-            None => anyhow::bail!("SSU2 handshake aborted (session closed)"),
-        }
-        self.spec.forget_state_watch(conn_id).await;
-
-        // The peer's RouterInfo must be known before the session is registered, and
-        // the session key is its RouterHash (one peer identifier). The handshake
-        // has already authenticated that hash.
-        if self
-            .netdb
-            .find_by_identity_hash(&peer_ident_hash)
-            .await
-            .is_none()
-        {
-            anyhow::bail!("no RouterInfo for peer ident hash");
-        }
-        self.register(conn_id, peer_ident_hash, true).await;
-        Ok(())
+        self.dial_with_timeout(
+            addr,
+            peer_static,
+            peer_intro,
+            peer_ident_hash,
+            peer_mtu,
+            pq_version,
+            fallback_pq512,
+            HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| anyhow!("{e}"))
     }
 
     /// The inbound consumer loop resolves the session peer, lazily registers the
@@ -1046,7 +1192,7 @@ impl Ssu2Handle {
         // This is the strongest reachability signal, the same as on the NTCP2 path.
         self.ctx.profiles().connected(&peer_pk).await;
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<I2npOutbound>(64);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<I2npOutbound>(128);
         let tx_watch = tx.clone();
         // The transport's queue sits behind this channel: the router's first-hop
         // check reads it, and the pump below waits on it.
@@ -1059,6 +1205,12 @@ impl Ssu2Handle {
         }
         self.ctx.set_backlog_probe(peer_pk, &tx_watch, backlog.clone());
         let drain_notify = self.ctx.session_drain_notifier(&peer_pk, &tx_watch);
+        // Keep only a `WeakSender` inside the pump task so dropping the router's
+        // route (via `close_peer_sessions` or replacement) closes `rx` immediately
+        // instead of leaving the pump and `registered` entry alive until the next
+        // 10 s maintenance tick.
+        let tx_weak = tx_watch.downgrade();
+        drop(tx_watch);
         // On an IdentHash collision the old session's queue moves to the new one,
         // flushed by the `register_session` swap above, and then the old session
         // receives `RequestTermination` with the `...ReplacedByNewSession` reason, number
@@ -1109,16 +1261,15 @@ impl Ssu2Handle {
             // the transport hands it back on a confirmed refusal with no clone, and
             // hands it over before taking anything else, which preserves FIFO
             // order.
-            let mut pending: Option<(I2npMessage, Option<(u32, u64)>)> = None;
+            let mut pending: std::collections::VecDeque<(I2npMessage, Option<(u32, u64)>)> =
+                std::collections::VecDeque::new();
             loop {
-                // A retained message is retried first. It waits only while the queue remains
-                // at its watermark, and a wake-up below means the room it was refused for has
+                // Retained messages are retried first. They wait only while the queue remains
+                // at its watermark, and a wake-up below means the room they were refused for has
                 // returned.
-                if pending.is_some() && !backlog.is_full() {
-                    if let Some((msg, header)) = pending.take() {
-                        match pump_send(&spec, conn_id, msg, header, &backlog, &mut pending)
-                            .await
-                        {
+                if !pending.is_empty() && !backlog.is_full() {
+                    if let Some((msg, header)) = pending.pop_front() {
+                        match pump_send(&spec, conn_id, msg, header, &backlog, &mut pending).await {
                             PumpSend::Sent | PumpSend::Retain => {}
                             PumpSend::Fatal => break,
                         }
@@ -1131,34 +1282,69 @@ impl Ssu2Handle {
                 // losing messages.
                 let full = backlog.is_full();
                 // There is nothing to read from the channel while a message is held.
-                let stalled = full || pending.is_some();
+                let stalled = full || !pending.is_empty();
                 tokio::select! {
                     _ = backlog.space(), if stalled => {}
                     out = rx.recv(), if !stalled => {
                         if let Some(n) = &drain_notify {
                             n.notify_one();
                         }
-                        let (msg, header) = match out {
-                            None => break,
-                            Some(I2npOutbound::Auto(m)) => (m, None),
+                        let Some(first) = out else { break };
+                        let unpack = |ob: I2npOutbound| match ob {
+                            I2npOutbound::Auto(m) => (m, None),
                             // The caller's id and expiration are kept, because a
                             // transit hop must forward the header it received
                             // (regenerating it broke reply correlation and carried
                             // an expired or zero deadline onward).
-                            Some(I2npOutbound::Forced { msg, msg_id, exp }) => {
+                            I2npOutbound::Forced { msg, msg_id, exp } => {
                                 (msg, Some((msg_id, exp)))
                             }
                         };
-                        match pump_send(&spec, conn_id, msg, header, &backlog, &mut pending)
-                            .await
-                        {
-                            PumpSend::Sent | PumpSend::Retain => {}
-                            PumpSend::Fatal => break,
+                        // Zero-latency coalescing: grab up to 7 additional ready
+                        // messages already sitting in `rx` without ever blocking, so
+                        // small bursts pack into one MTU-sized SSU2 datagram.
+                        const MAX_PUMP_BATCH: usize = 8;
+                        let mut batch = Vec::with_capacity(MAX_PUMP_BATCH);
+                        batch.push(unpack(first));
+                        while batch.len() < MAX_PUMP_BATCH {
+                            match rx.try_recv() {
+                                Ok(next) => batch.push(unpack(next)),
+                                Err(_) => break,
+                            }
+                        }
+                        if batch.len() == 1 {
+                            let (msg, header) = batch.pop().unwrap();
+                            match pump_send(&spec, conn_id, msg, header, &backlog, &mut pending)
+                                .await
+                            {
+                                PumpSend::Sent | PumpSend::Retain => {}
+                                PumpSend::Fatal => break,
+                            }
+                        } else {
+                            match spec.send_batch_with_headers_or_return(conn_id, batch).await {
+                                Ok(refused) if refused.is_empty() => {}
+                                Ok(refused) => {
+                                    if !backlog.is_full() {
+                                        tokio::time::sleep(Duration::from_millis(5)).await;
+                                    }
+                                    for item in refused.into_iter().rev() {
+                                        pending.push_front(item);
+                                    }
+                                }
+                                Err(e) => {
+                                    log_pump_send_failure(&spec, conn_id, &e).await;
+                                    break;
+                                }
+                            }
                         }
                     }
                     _ = iv.tick() => {
                         // This is an ownership check that used to be a 1 s poll of its own.
-                        if !ctx.session_holds(&peer_pk, &tx_watch).await {
+                        let still_owned = match tx_weak.upgrade() {
+                            Some(tx) => ctx.session_holds(&peer_pk, &tx).await,
+                            None => false,
+                        };
+                        if !still_owned {
                             debug!(conn_id, "SSU2 pump wound down (sender replaced or removed)");
                             break;
                         }
@@ -1237,12 +1423,17 @@ impl Ssu2Handle {
             // a self-feeding hot loop observed in the `live19` phantom storm. A message the
             // pump retained goes first because it left the channel before anything still
             // queued there.
-            let retained = pending.map(|(msg, header)| match header {
-                Some((msg_id, exp)) => I2npOutbound::Forced { msg, msg_id, exp },
-                None => I2npOutbound::Auto(msg),
-            });
-            let parked =
-                move_dead_send_queue(&ctx, &peer_pk, &tx_watch, retained, &mut rx).await;
+            let retained: Vec<I2npOutbound> = pending
+                .into_iter()
+                .map(|(msg, header)| match header {
+                    Some((msg_id, exp)) => I2npOutbound::Forced { msg, msg_id, exp },
+                    None => I2npOutbound::Auto(msg),
+                })
+                .collect();
+            if let Some(tx) = tx_weak.upgrade() {
+                ctx.remove_session_if(&peer_pk, &tx).await;
+            }
+            let parked = drain_dead_send_queue(&ctx, &peer_pk, retained, &mut rx).await;
             if parked > 0 {
                 debug!(
                     peer = ?peer_pk,
@@ -1253,7 +1444,11 @@ impl Ssu2Handle {
             // If a different sender holds the peer's route now, a newer session displaced
             // this one: the conn is tombstoned before its `registered` entry disappears, so
             // inbound frames on the old connID can never re-elect it (`register` refuses).
-            if ctx.session_superseded(&peer_pk, &tx_watch).await {
+            let was_superseded = match tx_weak.upgrade() {
+                Some(tx) => ctx.session_superseded(&peer_pk, &tx).await,
+                None => ctx.has_session(&peer_pk).await,
+            };
+            if was_superseded {
                 let mut superseded = superseded.lock().await;
                 if superseded.len() > 1024 {
                     let cutoff = epoch_secs().saturating_sub(3600);
@@ -1516,8 +1711,10 @@ impl Ssu2Handle {
                                             a.ssu2_static_key(),
                                             a.ssu2_intro_key(),
                                         ) {
-                                            if let Ok(ep) =
-                                                format!("{host}:{port}").parse::<SocketAddr>()
+                                            if let Some(ep) = format!("{host}:{port}")
+                                                .parse::<SocketAddr>()
+                                                .ok()
+                                                .and_then(public_ssu2_endpoint)
                                             {
                                                 first_dialable = Some((
                                                     ep,
@@ -1644,6 +1841,10 @@ impl Ssu2Handle {
         };
         match alice_relay_outcome(&resp, &p.bob_hash, &vk) {
             AliceRelayOutcome::Accepted { endpoint, token } => {
+                let Some(endpoint) = public_ssu2_endpoint(endpoint) else {
+                    debug!(nonce = resp.nonce, %endpoint, "introduction rejected: non-routable Charlie endpoint");
+                    return;
+                };
                 info!(nonce = resp.nonce, %endpoint, "introduction accepted — connecting to Charlie");
                 self.spec
                     .introduction_observe(resp.nonce, Some(endpoint), Some(token))
@@ -2394,7 +2595,7 @@ impl Ssu2Handle {
                     );
                     return;
                 }
-                let Some(alice_ep) = decision.endpoint else {
+                let Some(alice_ep) = decision.endpoint.and_then(public_ssu2_endpoint) else {
                     return;
                 };
                 // Alice's intro key is used for the direct probe and for msg 7 encryption.
@@ -2495,6 +2696,7 @@ impl Ssu2Handle {
                         let host = a.host()?;
                         let port = a.port()?;
                         let ep: SocketAddr = format!("{host}:{port}").parse().ok()?;
+                        let ep = public_ssu2_endpoint(ep)?;
                         let intro = a.ssu2_intro_key()?;
                         Some((ep, intro))
                     }),
@@ -2687,6 +2889,7 @@ fn replaced_conns_for_peer(
 /// messages are then handed to the session that now owns the peer's route, the
 /// replacement, or parked in the dial-on-demand queue for the next registration.
 /// Returns the number of messages parked.
+#[cfg(test)]
 async fn move_dead_send_queue(
     ctx: &RouterContext,
     peer_pk: &[u8; 32],
@@ -2695,9 +2898,18 @@ async fn move_dead_send_queue(
     rx: &mut tokio::sync::mpsc::Receiver<I2npOutbound>,
 ) -> usize {
     ctx.remove_session_if(peer_pk, tx_watch).await;
+    drain_dead_send_queue(ctx, peer_pk, retained.into_iter().collect(), rx).await
+}
+
+async fn drain_dead_send_queue(
+    ctx: &RouterContext,
+    peer_pk: &[u8; 32],
+    retained: Vec<I2npOutbound>,
+    rx: &mut tokio::sync::mpsc::Receiver<I2npOutbound>,
+) -> usize {
     let mut parked = 0usize;
-    // Because the pump's retained message left the channel ahead of everything
-    // still queued there, it is handed over first.
+    // Because the pump's retained messages left the channel ahead of everything
+    // still queued there, they are handed over first in FIFO order.
     let mut first = retained.into_iter();
     loop {
         let msg = match first.next() {
@@ -2738,7 +2950,7 @@ async fn pump_send(
     msg: I2npMessage,
     header: Option<(u32, u64)>,
     backlog: &i2p_transport_ssu2::transport::SendBacklog,
-    pending: &mut Option<(I2npMessage, Option<(u32, u64)>)>,
+    pending: &mut std::collections::VecDeque<(I2npMessage, Option<(u32, u64)>)>,
 ) -> PumpSend {
     match spec.send_with_header_or_return(conn_id, msg, header).await {
         Ok(SendAttempt::Accepted) => PumpSend::Sent,
@@ -2749,7 +2961,7 @@ async fn pump_send(
             if !backlog.is_full() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            *pending = Some((msg, header));
+            pending.push_front((msg, header));
             PumpSend::Retain
         }
         Err(e) => {

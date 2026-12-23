@@ -577,8 +577,8 @@ async fn send_target_batches(
 
     let mut sent: Vec<i2p_streaming::OutboundPacket> = Vec::new();
     let mut unsent: Vec<i2p_streaming::OutboundPacket> = Vec::new();
-    while !batches.is_empty() {
-        let batch = batches.remove(0);
+    let mut batch_iter = batches.into_iter();
+    while let Some(batch) = batch_iter.next() {
         let mut payloads: Vec<i2p_crypto::ratchet_payload::PayloadBlock> =
             Vec::with_capacity(batch.len());
         let mut batch_packets: Vec<i2p_streaming::OutboundPacket> =
@@ -606,9 +606,10 @@ async fn send_target_batches(
                     "streaming: batched outbound send failed; the rest of the order waits"
                 );
                 unsent.append(&mut batch_packets);
-                for rest in std::mem::take(&mut batches) {
+                for rest in batch_iter {
                     unsent.extend(rest.into_iter().map(|(packet, _)| packet));
                 }
+                break;
             }
         }
     }

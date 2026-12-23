@@ -225,6 +225,14 @@ pub struct PeerProfile {
     /// with 0 meaning unknown. Unlike `dial_rtt_ms`, which covers only session
     /// setup, it measures actual message forwarding.
     tunnel_hop_rtt_ms: f32,
+    /// An EWMA of observed sustained session throughput in KB/s (synced in
+    /// batches from lock-free `SessionActivity`), with 0 meaning no active-flow
+    /// sample yet.
+    goodput_kbps: f32,
+    /// Count of recent backlogged drops against this peer's session, decaying
+    /// by one point every [`TEST_FAIL_DECAY_SECS`] seconds of quiet.
+    backlog_drops: u32,
+    last_backlog_drop_secs: u64,
     /// The highest bandwidth class letter seen in the peer's `caps`: `K`,
     /// `L`, `M`, `N`, `O`, `P`, or `X`, with `'\0'` meaning unknown.
     bw_class: char,
@@ -293,6 +301,12 @@ struct ProfileSnapshot {
     dial_rtt_ms: f32,
     #[serde(default)]
     tunnel_hop_rtt_ms: f32,
+    #[serde(default)]
+    goodput_kbps: f32,
+    #[serde(default)]
+    backlog_drops: u32,
+    #[serde(default)]
+    last_backlog_drop_secs: u64,
     bw_class: char,
     is_floodfill_peer: bool,
     duplicated: bool,
@@ -328,6 +342,9 @@ impl ProfileSnapshot {
             bytes_received: p.bytes_received,
             dial_rtt_ms: p.dial_rtt_ms,
             tunnel_hop_rtt_ms: p.tunnel_hop_rtt_ms,
+            goodput_kbps: p.goodput_kbps,
+            backlog_drops: p.backlog_drops,
+            last_backlog_drop_secs: p.last_backlog_drop_secs,
             bw_class: p.bw_class,
             is_floodfill_peer: p.is_floodfill_peer,
             duplicated: p.duplicated,
@@ -355,6 +372,9 @@ impl ProfileSnapshot {
         p.bytes_received = self.bytes_received;
         p.dial_rtt_ms = self.dial_rtt_ms;
         p.tunnel_hop_rtt_ms = self.tunnel_hop_rtt_ms;
+        p.goodput_kbps = self.goodput_kbps;
+        p.backlog_drops = self.backlog_drops;
+        p.last_backlog_drop_secs = self.last_backlog_drop_secs;
         p.bw_class = self.bw_class;
         p.is_floodfill_peer = self.is_floodfill_peer;
         p.duplicated = self.duplicated;
@@ -540,21 +560,50 @@ impl PeerProfile {
             return 1.0;
         }
 
-        let estimate = |period_secs: u64| -> f32 {
-            let since = now.saturating_sub(period_secs);
-            let mut accepted = 0.0f32;
-            let mut rejected = 0.0f32;
-            let mut failed = 0.0f32;
-            for (ts, outcome) in &self.build_events {
-                if *ts < since {
-                    continue;
+        // Single reverse pass across the chronologically ordered `build_events`
+        // accumulates the 10-minute, 60-minute, and 24-hour windows simultaneously
+        // (stopping as soon as events fall older than 24 h).
+        let since_10m = now.saturating_sub(10 * 60);
+        let since_60m = now.saturating_sub(60 * 60);
+        let since_1d = now.saturating_sub(24 * 60 * 60);
+        let (mut a10, mut r10, mut f10) = (0.0f32, 0.0f32, 0.0f32);
+        let (mut a60, mut r60, mut f60) = (0.0f32, 0.0f32, 0.0f32);
+        let (mut a1d, mut r1d, mut f1d) = (0.0f32, 0.0f32, 0.0f32);
+        for &(ts, outcome) in self.build_events.iter().rev() {
+            if ts < since_1d {
+                break;
+            }
+            match outcome {
+                BuildOutcome::Accepted => {
+                    a1d += 1.0;
+                    if ts >= since_60m {
+                        a60 += 1.0;
+                        if ts >= since_10m {
+                            a10 += 1.0;
+                        }
+                    }
                 }
-                match outcome {
-                    BuildOutcome::Accepted => accepted += 1.0,
-                    BuildOutcome::Rejected => rejected += 1.0,
-                    BuildOutcome::Failed => failed += 1.0,
+                BuildOutcome::Rejected => {
+                    r1d += 1.0;
+                    if ts >= since_60m {
+                        r60 += 1.0;
+                        if ts >= since_10m {
+                            r10 += 1.0;
+                        }
+                    }
+                }
+                BuildOutcome::Failed => {
+                    f1d += 1.0;
+                    if ts >= since_60m {
+                        f60 += 1.0;
+                        if ts >= since_10m {
+                            f10 += 1.0;
+                        }
+                    }
                 }
             }
+        }
+        let finalize = |accepted: f32, rejected: f32, failed: f32, period_secs: u64| -> f32 {
             // Accepts are attenuated by rejects as `A * A/(A + 2R)`,
             // stretched to the one-hour estimate period, reduced by `4 * F`,
             // and lifted by the `GROWTH_FACTOR` baseline.
@@ -570,12 +619,12 @@ impl PeerProfile {
             val.max(0.0)
         };
 
-        let mut c10m = estimate(10 * 60);
+        let mut c10m = finalize(a10, r10, f10, 10 * 60);
         if c10m <= 0.0 {
             return 0.0;
         }
-        let c60m = estimate(60 * 60);
-        let c1d = estimate(24 * 60 * 60);
+        let c60m = finalize(a60, r60, f60, 60 * 60);
+        let c1d = finalize(a1d, r1d, f1d, 24 * 60 * 60);
         // A rejection inside the reorganize window halves the recent
         // estimate; the probabilistic rejection flag is examined first.
         if self.last_decline_secs != 0
@@ -620,17 +669,68 @@ impl PeerProfile {
 
     /// A speed value where higher means faster and 0 means no sample yet.
     ///
-    /// The tunnel-test share of a hop is the better speed signal, because it covers
-    /// message forwarding while dial RTT covers only session setup, so when both
-    /// are known the tunnel-test share dominates.
+    /// The tunnel-test share of a hop dominates dial RTT when both are known;
+    /// measured sustained `goodput_kbps` smoothly boosts high-throughput peers
+    /// (up to 2x at >= 128 KB/s) while recent `backlog_drops` attenuate peers
+    /// whose transport channel stalls. Peers with RTT samples only keep the
+    /// exact `1000.0 / eff_rtt_ms` value.
     fn speed_value(&self) -> f32 {
+        self.speed_value_at(now_secs())
+    }
+
+    fn speed_value_at(&self, now: u64) -> f32 {
         let eff_rtt_ms = match (self.tunnel_hop_rtt_ms > 0.0, self.dial_rtt_ms > 0.0) {
             (true, true) => 0.7 * self.tunnel_hop_rtt_ms + 0.3 * self.dial_rtt_ms,
             (true, false) => self.tunnel_hop_rtt_ms,
             (false, true) => self.dial_rtt_ms,
-            (false, false) => return 0.0,
+            (false, false) => {
+                if self.goodput_kbps > 0.0 {
+                    // Fallback speed estimate when a peer carried measured traffic
+                    // on an inbound session with no outbound dial RTT sample yet.
+                    let decayed = self.decayed_backlog_drops(now) as f32;
+                    return (self.goodput_kbps / 16.0).min(10.0) / (1.0 + 0.25 * decayed);
+                }
+                return 0.0;
+            }
         };
-        1000.0 / eff_rtt_ms
+        let base = 1000.0 / eff_rtt_ms;
+        let throughput_boost = 1.0 + (self.goodput_kbps / 64.0).clamp(0.0, 2.0) * 0.5;
+        let decayed_backlog = self.decayed_backlog_drops(now) as f32;
+        let backlog_factor = 1.0 / (1.0 + 0.25 * decayed_backlog);
+        base * throughput_boost * backlog_factor
+    }
+
+    fn decayed_backlog_drops(&self, now: u64) -> u32 {
+        if self.backlog_drops == 0 || self.last_backlog_drop_secs == 0 {
+            return 0;
+        }
+        let quiet = now.saturating_sub(self.last_backlog_drop_secs);
+        let decay = (quiet / TEST_FAIL_DECAY_SECS) as u32;
+        self.backlog_drops.saturating_sub(decay)
+    }
+
+    /// True when this profile has any real network interaction beyond a mere
+    /// caps observation from a NetDB scan.
+    fn has_interaction(&self) -> bool {
+        self.has_connected
+            || !self.build_events.is_empty()
+            || self.dial_rtt_ms > 0.0
+            || self.tunnel_hop_rtt_ms > 0.0
+            || self.goodput_kbps > 0.0
+            || self.bytes_sent > 0
+            || self.bytes_received > 0
+    }
+
+    /// True when a connected peer has no active failure, duplication, congestion
+    /// reject-all (`G`), or chronic tunnel-test failure flags.
+    fn is_reliable_at(&self, connected: bool, now: u64) -> bool {
+        connected
+            && self.has_connected
+            && !self.duplicated
+            && self.connect_failures == 0
+            && !self.unreachable_active(now)
+            && !self.rejected_all
+            && !(self.tunnel_test_fails >= 3 && self.tunnels_agreed == 0)
     }
 
     /// A measure of how long the router has been hearing from the peer,
@@ -689,6 +789,17 @@ pub struct TierThresholds {
     pub capacity: f32,
     /// The integration value separating well-integrated peers from the rest.
     pub integration: f32,
+}
+
+/// One peer's lock-free traffic, goodput, and backlog delta synced periodically
+/// from [`crate::context::RouterContext`] into [`PeerProfiles`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SessionTrafficDelta {
+    pub peer: [u8; 32],
+    pub sent_bytes: u64,
+    pub received_bytes: u64,
+    pub elapsed_secs: u64,
+    pub backlogged_drops: u32,
 }
 
 /// Aggregated live peer-profiling numbers for the web console and i2pcontrol.
@@ -798,6 +909,20 @@ impl PeerProfiles {
         self.inner.lock().await.get(pk).cloned().unwrap_or_default()
     }
 
+    /// Reads `last_traffic_secs()` for all `peers` under a single lock
+    /// acquisition without cloning any [`PeerProfile`], avoiding thousands of
+    /// back-to-back mutex acquisitions during session reaping.
+    pub async fn last_traffic_secs_batch(&self, peers: &[[u8; 32]]) -> Vec<([u8; 32], u64)> {
+        let map = self.inner.lock().await;
+        peers
+            .iter()
+            .map(|pk| {
+                let last = map.get(pk).map_or(0, PeerProfile::last_traffic_secs);
+                (*pk, last)
+            })
+            .collect()
+    }
+
     /// Records the return code of a build reply from this hop, updating its
     /// agreement or decline history.
     pub async fn build_response(&self, pk: &[u8; 32], ret: u8) {
@@ -888,14 +1013,19 @@ impl PeerProfiles {
         p.last_unreachable_secs = 0;
     }
 
-    /// Evaluates the probabilistic bad-peer verdict, allowing the
-    /// auto-expiring timestamps to be cleared as a side effect.
+    /// Evaluates the probabilistic bad-peer verdict without inserting an empty
+    /// profile for unknown peers.
     pub async fn is_bad(&self, pk: &[u8; 32]) -> bool {
         let roll = rand::random::<u32>();
         let rate = self.creation_rate_permille();
+        let now = now_secs();
         let mut map = self.inner.lock().await;
-        let p = entry(&mut map, pk);
-        p.is_bad_roll(now_secs(), roll, rate)
+        if let Some(p) = map.get_mut(pk) {
+            p.is_bad_roll(now, roll, rate)
+        } else {
+            let border = u64::from(roll % 100) * 10;
+            rate < border
+        }
     }
 
     /// Returns the precise tunnel creation success rate in per-mille.
@@ -912,10 +1042,12 @@ impl PeerProfiles {
             .store(permille, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Reports whether the peer is currently marked unreachable.
+    /// Reports whether the peer is currently marked unreachable without
+    /// inserting an empty profile for unknown peers.
     pub async fn is_unreachable(&self, pk: &[u8; 32]) -> bool {
         let mut map = self.inner.lock().await;
-        entry(&mut map, pk).unreachable_at(now_secs())
+        map.get_mut(pk)
+            .is_some_and(|p| p.unreachable_at(now_secs()))
     }
 
     /// Collects all peers currently marked unreachable in a single lock
@@ -1037,6 +1169,7 @@ impl PeerProfiles {
     /// make every send wait for whoever held the profile mutex. A dropped sample
     /// only leaves `last_send_success_secs` one send behind, because the next send
     /// refreshes it.
+    #[allow(dead_code)]
     pub fn record_bytes_sent_try(&self, pk: &[u8; 32], n: u64) {
         if let Ok(mut map) = self.inner.try_lock() {
             let p = entry(&mut map, pk);
@@ -1047,11 +1180,51 @@ impl PeerProfiles {
 
     /// Best-effort inbound accounting for the synchronous transport hooks,
     /// dropping the sample when the profile lock is contended.
+    #[allow(dead_code)]
     pub fn record_bytes_received_try(&self, pk: &[u8; 32], n: u64) {
         if let Ok(mut map) = self.inner.try_lock() {
             let p = entry(&mut map, pk);
             p.bytes_received = p.bytes_received.saturating_add(n);
             p.last_heard_from_secs = now_secs();
+        }
+    }
+
+    /// Applies batched lock-free traffic, sustained goodput, and backlog-drop
+    /// deltas harvested from live [`crate::context::RouterContext`] sessions
+    /// under **one** mutex acquisition, replacing per-packet `try_lock` calls.
+    pub async fn sync_session_traffic_batch(&self, deltas: &[SessionTrafficDelta]) {
+        if deltas.is_empty() {
+            return;
+        }
+        let now = now_secs();
+        let mut map = self.inner.lock().await;
+        for d in deltas {
+            if d.sent_bytes == 0 && d.received_bytes == 0 && d.backlogged_drops == 0 {
+                continue;
+            }
+            let p = entry(&mut map, &d.peer);
+            if d.sent_bytes > 0 {
+                p.bytes_sent = p.bytes_sent.saturating_add(d.sent_bytes);
+                p.last_send_success_secs = now;
+            }
+            if d.received_bytes > 0 {
+                p.bytes_received = p.bytes_received.saturating_add(d.received_bytes);
+                p.last_heard_from_secs = now;
+            }
+            let total_bytes = d.sent_bytes.saturating_add(d.received_bytes);
+            if total_bytes >= 2_048 && d.elapsed_secs > 0 {
+                let sample_kbps = (total_bytes as f32 / 1024.0) / (d.elapsed_secs as f32);
+                p.goodput_kbps = if p.goodput_kbps > 0.0 {
+                    0.75 * p.goodput_kbps + 0.25 * sample_kbps
+                } else {
+                    sample_kbps
+                };
+            }
+            if d.backlogged_drops > 0 {
+                let decayed = p.decayed_backlog_drops(now);
+                p.backlog_drops = decayed.saturating_add(d.backlogged_drops).min(32);
+                p.last_backlog_drop_secs = now;
+            }
         }
     }
 
@@ -1125,15 +1298,30 @@ impl PeerProfiles {
                 }
                 return t;
             }
-            map.values()
+            let interacted: Vec<(f32, f32, f32)> = map
+                .values()
+                .filter(|p| p.has_interaction())
                 .map(|p| {
                     (
                         p.capacity_value(now),
-                        p.speed_value(),
+                        p.speed_value_at(now),
                         p.integration_value(now),
                     )
                 })
-                .collect()
+                .collect();
+            if interacted.is_empty() {
+                map.values()
+                    .map(|p| {
+                        (
+                            p.capacity_value(now),
+                            p.speed_value_at(now),
+                            p.integration_value(now),
+                        )
+                    })
+                    .collect()
+            } else {
+                interacted
+            }
         };
         let mut t = TierThresholds::default();
         // The entries are ordered by capacity, highest first.
@@ -1398,16 +1586,20 @@ impl PeerProfiles {
         let mut taken: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
         let mut map = self.inner.lock().await;
         // The first pass selects fast peers that are also well integrated.
+        // Unknown peers are never inserted on read so NetDB scans do not bloat the map.
         for &pk in &order {
             if selected.len() == count {
                 break;
             }
-            let p = entry(&mut map, &pk);
+            let Some(p) = map.get_mut(&pk) else {
+                continue;
+            };
             let roll = rand::random::<u32>();
             if p.is_bad_roll(now, roll, rate) {
                 continue;
             }
-            let fast = p.speed_value() > 0.0 && p.speed_value() >= th.speed;
+            let spd = p.speed_value_at(now);
+            let fast = spd > 0.0 && spd >= th.speed;
             if fast && p.integration_value(now) >= th.integration && taken.insert(pk) {
                 selected.push(pk);
             }
@@ -1421,7 +1613,9 @@ impl PeerProfiles {
             if taken.contains(&pk) {
                 continue;
             }
-            let p = entry(&mut map, &pk);
+            let Some(p) = map.get_mut(&pk) else {
+                continue;
+            };
             let roll = rand::random::<u32>();
             if p.is_bad_roll(now, roll, rate) {
                 continue;
@@ -1432,7 +1626,8 @@ impl PeerProfiles {
                 selected.push(pk);
             }
         }
-        // The third pass selects any remaining peer that is not bad.
+        // The third pass selects any remaining peer that is not bad (including
+        // unseen peers without inserting empty stub profiles).
         for &pk in &order {
             if selected.len() == count {
                 break;
@@ -1440,9 +1635,13 @@ impl PeerProfiles {
             if taken.contains(&pk) {
                 continue;
             }
-            let p = entry(&mut map, &pk);
             let roll = rand::random::<u32>();
-            if p.is_bad_roll(now, roll, rate) {
+            let bad = if let Some(p) = map.get_mut(&pk) {
+                p.is_bad_roll(now, roll, rate)
+            } else {
+                rate < u64::from(roll % 100) * 10
+            };
+            if bad {
                 continue;
             }
             selected.push(pk);
@@ -1452,12 +1651,8 @@ impl PeerProfiles {
 
     /// Learns each candidate's advertised `caps` and reports its
     /// [`SelectionFlags`] for the entire batch under **one** lock
-    /// acquisition.
-    ///
-    /// The hop-selection loops once took the profile mutex three times per
-    /// candidate, for `is_bad`, `observe_caps`, and `get`, over every active
-    /// session plus the NetDB sample on every pool build. Each `bad` flag is an
-    /// independent probabilistic roll, exactly like [`Self::is_bad`].
+    /// acquisition, without inserting empty stubs or refreshing `last_access_secs`
+    /// when caps are unchanged (so `prune_idle` can reclaim untouched NetDB peers).
     pub async fn selection_snapshot(
         &self,
         candidates: &[(&[u8; 32], &str)],
@@ -1467,18 +1662,46 @@ impl PeerProfiles {
         let mut map = self.inner.lock().await;
         let mut out = HashMap::with_capacity(candidates.len());
         for (pk, caps) in candidates {
-            let p = entry(&mut map, pk);
-            learn_caps(p, caps);
             let roll = rand::random::<u32>();
-            out.insert(
-                **pk,
-                SelectionFlags {
-                    bad: p.is_bad_roll(now, roll, rate),
-                    soft_bad: p.soft_bad_at(now),
-                    high_bandwidth: p.is_high_bandwidth_class(),
-                    bw_class: p.bw_class,
-                },
-            );
+            if let Some(p) = map.get_mut(*pk) {
+                let prev = (p.bw_class, p.is_floodfill_peer, p.rejected_all);
+                learn_caps(p, caps);
+                if (p.bw_class, p.is_floodfill_peer, p.rejected_all) != prev {
+                    p.last_access_secs = now;
+                }
+                out.insert(
+                    **pk,
+                    SelectionFlags {
+                        bad: p.is_bad_roll(now, roll, rate),
+                        soft_bad: p.soft_bad_at(now),
+                        high_bandwidth: p.is_high_bandwidth_class(),
+                        bw_class: p.bw_class,
+                    },
+                );
+            } else if !caps.is_empty() {
+                let p = entry(&mut map, pk);
+                learn_caps(p, caps);
+                out.insert(
+                    **pk,
+                    SelectionFlags {
+                        bad: p.is_bad_roll(now, roll, rate),
+                        soft_bad: p.soft_bad_at(now),
+                        high_bandwidth: p.is_high_bandwidth_class(),
+                        bw_class: p.bw_class,
+                    },
+                );
+            } else {
+                let bad = rate < u64::from(roll % 100) * 10;
+                out.insert(
+                    **pk,
+                    SelectionFlags {
+                        bad,
+                        soft_bad: true,
+                        high_bandwidth: false,
+                        bw_class: '\0',
+                    },
+                );
+            }
         }
         out
     }
@@ -1507,6 +1730,7 @@ impl PeerProfiles {
         &self,
         active: &std::collections::HashSet<[u8; 32]>,
     ) -> ProfileStats {
+        let now = now_secs();
         let map = self.inner.lock().await;
         let mut connected = 0usize;
         let mut reliable = 0usize;
@@ -1517,7 +1741,7 @@ impl PeerProfiles {
         for (pk, p) in map.iter() {
             if active.contains(pk) && p.has_connected {
                 connected += 1;
-                if !p.duplicated && p.connect_failures == 0 {
+                if p.is_reliable_at(true, now) {
                     reliable += 1;
                 }
             }
@@ -1600,7 +1824,7 @@ fn peer_row(
         // This follows the same rule as the aggregate
         // `ProfileStats::reliable_peers`, keeping the summary above the list
         // in agreement with its individual rows.
-        reliable: connected && p.has_connected && !p.duplicated && p.connect_failures == 0,
+        reliable: p.is_reliable_at(connected, now),
         banned: p.duplicated || p.unreachable_active(now),
         bytes_sent: p.bytes_sent,
         bytes_received: p.bytes_received,

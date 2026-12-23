@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 Format: Keep entries brief. Unreleased section collects changes pending the next tag.
 
 ## [Unreleased]
+### Added
+
+- **Local release packaging scripts** (2026-12-20).
+  `packaging/linux/build_release.sh`, `packaging/windows/build_release.ps1`, and
+  `packaging/freebsd/build_release.sh` reproduce the installer and archive
+  artifacts of `.github/workflows/release.yml` from the command line without
+  GitHub Actions, writing them to `dist/` with `SHA256SUMS`; see
+  `packaging/README.md`.
+
 ### Fixed
 
 - **MTU hardening: RouterInfo deadlock, I2NP preservation and honest SSU2 MTU**

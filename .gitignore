@@ -61,6 +61,7 @@ peerProfiles/
 logs/
 i2p-data/
 i2p-rs/
+tools/
 
 # Analysis scratch, where tools/profile-log.ps1 and its companions write
 tmp_extract/

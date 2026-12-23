@@ -669,3 +669,88 @@ fn profile_store_save_runs_on_blocking_pool_and_round_trips() {
         std::fs::remove_dir_all(&dir).ok();
     });
 }
+
+/// Read-only lookups (`is_bad`, `is_unreachable`, `select_peers`, and empty-caps
+/// `selection_snapshot`) must not insert empty stub profiles into the table.
+#[tokio::test]
+async fn read_only_profile_queries_do_not_bloat_table() {
+    let profs = PeerProfiles::default();
+    let unseen1 = pk(0xD1);
+    let unseen2 = pk(0xD2);
+    let unseen3 = pk(0xD3);
+
+    assert!(!profs.is_unreachable(&unseen1).await);
+    assert!(!profs.is_bad(&unseen1).await);
+    let _ = profs.select_peers(&[unseen1, unseen2, unseen3], 2).await;
+    let _ = profs.selection_snapshot(&[(&unseen1, ""), (&unseen2, "")]).await;
+    assert_eq!(
+        profs.len().await,
+        0,
+        "read-only queries must never create empty profiles"
+    );
+}
+
+/// Batched traffic sync feeds `bytes_sent`, `bytes_received`, sustained
+/// `goodput_kbps`, and `backlog_drops` into `PeerProfiles`, lifting fast
+/// high-goodput peers above slow or backlogged peers, while `reliable_peers`
+/// excludes `G` (reject-all) and chronically test-failing peers.
+#[tokio::test]
+async fn traffic_batch_sync_ranks_high_goodput_above_backlogged_and_refines_reliable() {
+    let profs = PeerProfiles::default();
+    let fast_high_gp = pk(0xE1);
+    let slow_backlogged = pk(0xE2);
+    let congested_g = pk(0xE3);
+    let test_flaky = pk(0xE4);
+
+    for p in [fast_high_gp, slow_backlogged, congested_g, test_flaky] {
+        profs.connected(&p).await;
+        profs.record_dial_rtt(&p, 100).await;
+    }
+    profs.observe_caps(&congested_g, "XG").await;
+    for _ in 0..3 {
+        profs.tunnel_test_failed(&test_flaky).await;
+    }
+
+    // Equal 100 ms RTT, but `fast_high_gp` moves 1.5 MiB in 10 s (150 KB/s, 0 backlog)
+    // while `slow_backlogged` moves 10 KiB in 10 s with 6 backlog drops.
+    profs
+        .sync_session_traffic_batch(&[
+            SessionTrafficDelta {
+                peer: fast_high_gp,
+                sent_bytes: 1_000_000,
+                received_bytes: 536_000,
+                elapsed_secs: 10,
+                backlogged_drops: 0,
+            },
+            SessionTrafficDelta {
+                peer: slow_backlogged,
+                sent_bytes: 5_000,
+                received_bytes: 5_000,
+                elapsed_secs: 10,
+                backlogged_drops: 6,
+            },
+        ])
+        .await;
+
+    let p_fast = profs.get(&fast_high_gp).await;
+    let p_slow = profs.get(&slow_backlogged).await;
+    assert_eq!(p_fast.bytes_sent, 1_000_000);
+    assert_eq!(p_fast.bytes_received, 536_000);
+    assert!(
+        p_fast.speed_value() > p_slow.speed_value() * 3.0,
+        "high-goodput peer ({}) must outscore backlogged peer ({})",
+        p_fast.speed_value(),
+        p_slow.speed_value()
+    );
+
+    let active: std::collections::HashSet<[u8; 32]> =
+        [fast_high_gp, slow_backlogged, congested_g, test_flaky]
+            .into_iter()
+            .collect();
+    let stats = profs.stats_with_active(&active).await;
+    assert_eq!(stats.connected_peers, 4);
+    assert_eq!(
+        stats.reliable_peers, 2,
+        "G-cap and 3x test-failing zero-agreed peers must not count as reliable"
+    );
+}

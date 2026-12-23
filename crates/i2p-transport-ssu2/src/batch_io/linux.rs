@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
-use super::{take_buf, try_recv_batch_loop, UDP_BATCH_SIZE, UDP_MAX_DGRAM};
+use super::{take_buf, try_recv_batch_loop, RecvBatchScratch, UDP_BATCH_SIZE, UDP_MAX_DGRAM};
 
 fn sockaddr_to_std(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
@@ -78,17 +78,24 @@ pub(super) fn try_recv_batch_mmsg(
     sock: &UdpSocket,
     out: &mut Vec<(Vec<u8>, SocketAddr)>,
     pool_rx: &mut mpsc::Receiver<Vec<u8>>,
+    scratch: &mut RecvBatchScratch,
 ) -> io::Result<usize> {
     use std::os::fd::AsRawFd;
     use tokio::io::Interest;
 
-    let mut bufs: Vec<Vec<u8>> = (0..UDP_BATCH_SIZE)
-        .map(|_| {
-            let mut v = take_buf(pool_rx);
-            v.resize(UDP_MAX_DGRAM, 0);
-            v
-        })
-        .collect();
+    // Lazily populate persistent slot buffers; untouched slots from prior calls
+    // stay allocated with `len == 0` and `capacity >= UDP_MAX_DGRAM` without
+    // zero-filling or reallocating on every wakeup.
+    while scratch.bufs.len() < UDP_BATCH_SIZE {
+        scratch.bufs.push(take_buf(pool_rx));
+    }
+    for buf in scratch.bufs.iter_mut() {
+        buf.clear();
+        if buf.capacity() < UDP_MAX_DGRAM {
+            buf.reserve(UDP_MAX_DGRAM - buf.len());
+        }
+    }
+
     let mut addrs: [libc::sockaddr_storage; UDP_BATCH_SIZE] =
         // SAFETY: an array of zeroed `sockaddr_storage` values is valid.
         unsafe { std::mem::zeroed() };
@@ -97,8 +104,8 @@ pub(super) fn try_recv_batch_mmsg(
 
     for i in 0..UDP_BATCH_SIZE {
         iovs[i] = libc::iovec {
-            iov_base: bufs[i].as_mut_ptr() as *mut libc::c_void,
-            iov_len: bufs[i].len(),
+            iov_base: scratch.bufs[i].spare_capacity_mut().as_mut_ptr() as *mut libc::c_void,
+            iov_len: UDP_MAX_DGRAM,
         };
         msgs[i].msg_hdr.msg_name =
             (&mut addrs[i] as *mut libc::sockaddr_storage) as *mut libc::c_void;
@@ -110,8 +117,9 @@ pub(super) fn try_recv_batch_mmsg(
 
     let fd = sock.as_raw_fd();
     let res = sock.try_io(Interest::READABLE, || {
-        // SAFETY: `msgs`, `iovs`, `bufs`, and `addrs` all stay alive for the duration
-        // of the non-blocking `recvmmsg` call.
+        // SAFETY: `msgs`, `iovs`, `scratch.bufs`, and `addrs` all stay alive for
+        // the duration of the non-blocking `recvmmsg` call, and every `iov_base`
+        // points to at least `UDP_MAX_DGRAM` writable bytes.
         let n = unsafe {
             libc::recvmmsg(
                 fd,
@@ -131,10 +139,15 @@ pub(super) fn try_recv_batch_mmsg(
     match res {
         Ok(n) => {
             let mut pushed = 0usize;
-            for (i, mut buf) in bufs.into_iter().take(n).enumerate() {
-                let len = (msgs[i].msg_len as usize).min(buf.len());
-                buf.truncate(len);
+            for i in 0..n.min(UDP_BATCH_SIZE) {
+                let len = (msgs[i].msg_len as usize).min(UDP_MAX_DGRAM);
                 if let Some(addr) = sockaddr_to_std(&addrs[i]) {
+                    let mut buf = std::mem::replace(&mut scratch.bufs[i], take_buf(pool_rx));
+                    // SAFETY: `recvmmsg` initialized the first `len` bytes of
+                    // `buf`'s spare capacity (`len <= UDP_MAX_DGRAM <= buf.capacity()`).
+                    unsafe {
+                        buf.set_len(len);
+                    }
                     out.push((buf, addr));
                     pushed += 1;
                 }
@@ -143,32 +156,35 @@ pub(super) fn try_recv_batch_mmsg(
         }
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
         Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
-            try_recv_batch_loop(sock, out, pool_rx)
+            let mut tmp = [0u8; UDP_MAX_DGRAM];
+            try_recv_batch_loop(sock, out, pool_rx, &mut tmp)
         }
         Err(e) => Err(e),
     }
 }
 
-/// A synchronous `sendmmsg(2)` helper for one chunk, keeping the `!Send` `iovec`
-/// and `mmsghdr` slices strictly off the async state machine across `.await`.
+/// A synchronous `sendmmsg(2)` helper for one chunk of at most `UDP_BATCH_SIZE`
+/// datagrams, keeping the `!Send` `iovec` and `mmsghdr` arrays on the stack and
+/// strictly off the async state machine across `.await`.
 fn try_send_chunk_mmsg(
     sock: &UdpSocket,
     chunk: &[(SocketAddr, &[u8])],
-) -> io::Result<Vec<usize>> {
+) -> io::Result<([usize; UDP_BATCH_SIZE], usize)> {
     use std::os::fd::AsRawFd;
     use tokio::io::Interest;
 
-    let count = chunk.len();
-    let mut addrs = Vec::with_capacity(count);
-    let mut iovs = Vec::with_capacity(count);
-    let mut msgs: Vec<libc::mmsghdr> = vec![unsafe { std::mem::zeroed() }; count];
+    let count = chunk.len().min(UDP_BATCH_SIZE);
+    let mut addrs: [(libc::sockaddr_storage, libc::socklen_t); UDP_BATCH_SIZE] =
+        unsafe { std::mem::zeroed() };
+    let mut iovs: [libc::iovec; UDP_BATCH_SIZE] = unsafe { std::mem::zeroed() };
+    let mut msgs: [libc::mmsghdr; UDP_BATCH_SIZE] = unsafe { std::mem::zeroed() };
 
-    for &(dest, payload) in chunk {
-        addrs.push(std_to_sockaddr(dest));
-        iovs.push(libc::iovec {
+    for (i, &(dest, payload)) in chunk.iter().take(count).enumerate() {
+        addrs[i] = std_to_sockaddr(dest);
+        iovs[i] = libc::iovec {
             iov_base: payload.as_ptr() as *mut libc::c_void,
             iov_len: payload.len(),
-        });
+        };
     }
     for i in 0..count {
         msgs[i].msg_hdr.msg_name =
@@ -180,8 +196,8 @@ fn try_send_chunk_mmsg(
 
     let fd = sock.as_raw_fd();
     let sent = sock.try_io(Interest::WRITABLE, || {
-        // SAFETY: every slice (`msgs`, `iovs`, `addrs`, and `chunk`) remains alive for
-        // the duration of `sendmmsg`.
+        // SAFETY: every stack array (`msgs`, `iovs`, `addrs`) and `chunk` remain
+        // alive for the duration of `sendmmsg`.
         let sent = unsafe {
             libc::sendmmsg(
                 fd,
@@ -197,7 +213,11 @@ fn try_send_chunk_mmsg(
         }
     })?;
 
-    Ok(msgs.iter().take(sent).map(|m| m.msg_len as usize).collect())
+    let mut lens = [0usize; UDP_BATCH_SIZE];
+    for (dst, m) in lens.iter_mut().zip(msgs.iter()).take(sent) {
+        *dst = m.msg_len as usize;
+    }
+    Ok((lens, sent))
 }
 
 pub(super) async fn send_batch_mmsg(
@@ -210,9 +230,9 @@ pub(super) async fn send_batch_mmsg(
     while offset < items.len() {
         let chunk = &items[offset..(offset + UDP_BATCH_SIZE).min(items.len())];
         match try_send_chunk_mmsg(sock, chunk) {
-            Ok(sent_lens) if !sent_lens.is_empty() => {
-                offset += sent_lens.len();
-                for len in sent_lens {
+            Ok((sent_lens, sent_count)) if sent_count > 0 => {
+                offset += sent_count;
+                for &len in &sent_lens[..sent_count] {
                     results.push(Ok(len));
                 }
             }

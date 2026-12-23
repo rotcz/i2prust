@@ -192,35 +192,65 @@ const X_REPLAY_MAX: usize = 8192;
 const ABORT_CLOSE_DELAY_MIN_MS: u64 = 1050;
 const ABORT_CLOSE_DELAY_MAX_MS: u64 = 1350;
 
+struct SeenXCache {
+    entries: std::collections::HashMap<[u8; 32], Instant>,
+    ops_since_prune: u32,
+    last_prune: Instant,
+}
+
 /// Recently seen `SessionRequest` `X` blocks. A replay is useless to an attacker,
 /// since Bob's ephemeral `Y` differs and the options tag never validates, yet the
 /// replay is recognizable before the DH work is done.
-static SEEN_X: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<[u8; 32], Instant>>> =
-    std::sync::OnceLock::new();
+static SEEN_X: std::sync::OnceLock<std::sync::Mutex<SeenXCache>> = std::sync::OnceLock::new();
 
 /// This helper records `x` and returns `true` when it had already been seen within
 /// [`X_REPLAY_TTL`].
+///
+/// Expiry sweeps are amortized (at most once every 64 handshakes & 5 s, or when
+/// the table hits [`X_REPLAY_MAX`]) while hits still verify `elapsed < X_REPLAY_TTL`,
+/// avoiding an O(`X_REPLAY_MAX`) full-table `retain` under the global mutex on
+/// every incoming `SessionRequest`.
 fn x_seen_before(x: &[u8; 32]) -> bool {
+    const PRUNE_EVERY_OPS: u32 = 64;
+    const PRUNE_MIN_INTERVAL: Duration = Duration::from_secs(5);
     let now = Instant::now();
-    let cache = SEEN_X.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let cache = SEEN_X.get_or_init(|| {
+        std::sync::Mutex::new(SeenXCache {
+            entries: std::collections::HashMap::new(),
+            ops_since_prune: 0,
+            last_prune: now,
+        })
+    });
     let mut guard = match cache.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    guard.retain(|_, t| now.duration_since(*t) < X_REPLAY_TTL);
-    if guard.contains_key(x) {
-        return true;
+    if let Some(&seen_at) = guard.entries.get(x) {
+        if now.duration_since(seen_at) < X_REPLAY_TTL {
+            return true;
+        }
+        guard.entries.remove(x);
     }
-    if guard.len() >= X_REPLAY_MAX {
+    guard.ops_since_prune = guard.ops_since_prune.saturating_add(1);
+    let should_prune = guard.entries.len() >= X_REPLAY_MAX
+        || (guard.ops_since_prune >= PRUNE_EVERY_OPS
+            && now.duration_since(guard.last_prune) >= PRUNE_MIN_INTERVAL);
+    if should_prune {
+        guard.entries.retain(|_, t| now.duration_since(*t) < X_REPLAY_TTL);
+        guard.ops_since_prune = 0;
+        guard.last_prune = now;
+    }
+    if guard.entries.len() >= X_REPLAY_MAX {
         if let Some(oldest) = guard
+            .entries
             .iter()
             .min_by_key(|(_, t)| **t)
             .map(|(k, _)| *k)
         {
-            guard.remove(&oldest);
+            guard.entries.remove(&oldest);
         }
     }
-    guard.insert(*x, now);
+    guard.entries.insert(*x, now);
     false
 }
 
@@ -965,7 +995,7 @@ pub async fn session_task(
         &mut send_mask,
         recv_mask,
         rx,
-        inbound_tx,
+        inbound_tx.map(InboundSender::Raw),
         None,
         Some(local_ri.to_vec()),
         true,
@@ -1318,6 +1348,7 @@ async fn handle_incoming_inner(
     // abort path measures its close delay from this instant so that the classic and
     // hybrid branches cannot be told apart by timing.
     let hs_started = Instant::now();
+    let hooks_for_close = hooks.clone();
     let handshake =
         handshake_responder(&mut stream, keys, hooks, peer_id, variant, pending_release).await;
     let session = match handshake {
@@ -1328,25 +1359,26 @@ async fn handle_incoming_inner(
         }
     };
     let EstablishedSession {
+        peer_key,
         send_key,
         recv_key,
         mut send_mask,
         recv_mask,
         mut rx,
         tx,
+        tx_weak,
         inbound_tx,
         peer_ri_tx,
         our_ri,
         backlog,
     } = session;
-    // The hook retains a clone of `tx`, and this binding keeps the last sender alive
-    // through the data phase, just as it stayed alive before the handshake and the
-    // session loop were separated into two functions.
+    // Retained only when no hook owns `tx` (hookless/test callers); when the
+    // router owns `tx`, dropping the route closes `rx` and ends the socket immediately.
     let _tx = tx;
     // Enter the main session loop. As the responder we send our RouterInfo right
     // after establishment, following the reference transport: the dialer holds no
     // fresh copy from this side, and the frame keeps directly connected peers fresh.
-    run_session_io(
+    let res = run_session_io(
         stream,
         &send_key,
         &recv_key,
@@ -1359,20 +1391,56 @@ async fn handle_incoming_inner(
         false,
         &backlog,
     )
-    .await
+    .await;
+    if let Some(h) = hooks_for_close {
+        h.on_session_closed(peer_key, tx_weak);
+    }
+    res
+}
+
+/// Maximum buffered I2NP payload bytes queued between the NTCP2 reader loop
+/// and the per-session inbound dispatcher task. Bounds worst-case memory to
+/// 256 KiB per session even when a hostile peer sends max-size 64 KiB frames,
+/// while keeping up to 64 small tunnel messages in flight.
+const INBOUND_QUEUE_MAX_BYTES: usize = 256 * 1024;
+
+/// Sender side of the per-session inbound I2NP queue: either a raw external
+/// `mpsc::Sender` (public caller/test API) or a byte-budgeted internal channel.
+pub(crate) enum InboundSender {
+    Raw(mpsc::Sender<InboundI2np>),
+    Bounded {
+        tx: mpsc::Sender<(InboundI2np, tokio::sync::OwnedSemaphorePermit)>,
+        bytes: Arc<tokio::sync::Semaphore>,
+    },
+}
+
+impl InboundSender {
+    async fn send(&self, msg: InboundI2np) -> bool {
+        match self {
+            InboundSender::Raw(tx) => tx.send(msg).await.is_ok(),
+            InboundSender::Bounded { tx, bytes } => {
+                let cost = msg.msg.payload.len().clamp(1, INBOUND_QUEUE_MAX_BYTES) as u32;
+                let Ok(permit) = Arc::clone(bytes).acquire_many_owned(cost).await else {
+                    return false;
+                };
+                tx.send((msg, permit)).await.is_ok()
+            }
+        }
+    }
 }
 
 /// Holds the data-phase state handed over by the responder handshake.
 struct EstablishedSession {
+    peer_key: [u8; 32],
     send_key: [u8; 32],
     recv_key: [u8; 32],
     send_mask: SipLenMask,
     recv_mask: SipLenMask,
     rx: mpsc::Receiver<I2npOutbound>,
-    /// This is the session's own sender; were every sender dropped, the loop would
-    /// end.
-    tx: mpsc::Sender<I2npOutbound>,
-    inbound_tx: Option<mpsc::Sender<InboundI2np>>,
+    /// Retained only when no hook owns the sender (`!owns_session_sender()`).
+    tx: Option<mpsc::Sender<I2npOutbound>>,
+    tx_weak: mpsc::WeakSender<I2npOutbound>,
+    inbound_tx: Option<InboundSender>,
     peer_ri_tx: Option<mpsc::Sender<(VerifiedRouterInfo, bool)>>,
     our_ri: Option<Vec<u8>>,
     backlog: Arc<SessionBacklog>,
@@ -1921,16 +1989,25 @@ async fn handshake_responder(
     // (`peer_key`, the peer's RouterHash) was computed during the SessionConfirmed
     // checks above.
     let (tx, rx) = mpsc::channel::<I2npOutbound>(128);
+    let tx_weak = tx.downgrade();
     let backlog = Arc::new(SessionBacklog::new());
-    if let Some(h) = &hooks {
+    let retained_tx = if let Some(h) = &hooks {
         // This is the host-check point of the reference: the mismatch itself terminated
         // above, while this hook retains the stale-RouterInfo profile marking for the
         // accepted path.
         if let Ok(peer_addr) = stream.peer_addr() {
             h.on_peer_verified(peer_key, alice_ri.get(), peer_addr);
         }
-        h.on_new_session_with_backlog(peer_key, tx.clone(), Arc::clone(&backlog));
-    }
+        if h.owns_session_sender() {
+            h.on_new_session_with_backlog(peer_key, tx, Arc::clone(&backlog));
+            None
+        } else {
+            h.on_new_session_with_backlog(peer_key, tx.clone(), Arc::clone(&backlog));
+            Some(tx)
+        }
+    } else {
+        Some(tx)
+    };
 
     // Data-phase RouterInfo blocks are stored through the same hook, as the reference
     // frame processor does. The session loop seals each block before it reaches this
@@ -1959,11 +2036,14 @@ async fn handshake_responder(
         None
     };
 
-    // A channel is created to forward inbound messages to the hooks.
-    let (inbound_tx, mut inbound_rx) = mpsc::channel::<InboundI2np>(64);
+    // A byte-bounded channel forwards inbound messages to the hooks so that
+    // max-size 64 KiB frames cannot accumulate 4 MiB per stalled session.
+    let inbound_bytes = Arc::new(tokio::sync::Semaphore::new(INBOUND_QUEUE_MAX_BYTES));
+    let (inbound_tx, mut inbound_rx) =
+        mpsc::channel::<(InboundI2np, tokio::sync::OwnedSemaphorePermit)>(64);
     let hooks_for_inbound = hooks.clone();
     tokio::spawn(async move {
-        while let Some(msg) = inbound_rx.recv().await {
+        while let Some((msg, _permit)) = inbound_rx.recv().await {
             if let Some(h) = &hooks_for_inbound {
                 h.on_inbound(peer_key, msg.msg, msg.msg_id, msg.exp_ms);
             }
@@ -1984,13 +2064,18 @@ async fn handshake_responder(
     // copy from this side, and the frame keeps directly connected peers fresh.
     let our_ri = hooks.as_ref().and_then(|h| h.local_router_info());
     Ok(EstablishedSession {
+        peer_key,
         send_key: k_ba,
         recv_key: k_ab,
         send_mask,
         recv_mask,
         rx,
-        tx,
-        inbound_tx: Some(inbound_tx),
+        tx: retained_tx,
+        tx_weak,
+        inbound_tx: Some(InboundSender::Bounded {
+            tx: inbound_tx,
+            bytes: inbound_bytes,
+        }),
         peer_ri_tx: peer_ri_wire,
         our_ri,
         backlog,
@@ -2029,14 +2114,13 @@ const READ_BUFFER_BYTES: usize = 8 * 1024;
 const MAX_ROUTER_INFO_BLOCK: usize = 8 * 1024;
 
 /// The number of frames the reader task may run ahead of the session loop.
-///
-/// The loop writes each outbound frame before polling the next arm, so a blocked
-/// `write_all` (with the TCP send buffer full) stops it from draining `frame_rx`.
-/// With the old four-slot channel the reader stalled right behind it while inbound
-/// frames queued in the kernel instead. The channel stores frame buffers only, so
-/// an idle session holds no extra memory, and 32 slots cover a burst of small
-/// frames and a few full-size ones.
 const READ_AHEAD_FRAMES: usize = 32;
+
+/// Maximum buffered read-ahead bytes per NTCP2 session before the reader task
+/// pauses reading from the TCP socket, letting the kernel TCP receive window
+/// exert natural backpressure instead of buffering up to 32 × 64 KiB (~2 MiB)
+/// of unread frames in user space.
+const READ_AHEAD_MAX_BYTES: usize = 128 * 1024;
 
 /// The size of the AEAD tag appended to every data-phase frame (Poly1305). Only
 /// the test helpers size buffers with it now that frames grow on demand.
@@ -2085,11 +2169,26 @@ pub struct SessionBacklog {
     /// Wakes transit senders that are waiting for channel headroom the moment the
     /// session writer drains messages from `rx`.
     drained: Arc<tokio::sync::Notify>,
+    /// Set by the router when a live tunnel is bound to an otherwise idle NTCP2
+    /// session approaching its 120 s timeout; consumed on the 5 s `idle_check`
+    /// tick to emit a legal Padding-only keepalive frame that refreshes both ends.
+    keepalive_requested: std::sync::atomic::AtomicBool,
 }
 
 impl SessionBacklog {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Requests a single Padding-only keepalive frame on the next `idle_check`
+    /// tick if this NTCP2 session is approaching its 120 s idle timeout.
+    pub fn request_keepalive(&self) {
+        self.keepalive_requested.store(true, Ordering::Relaxed);
+    }
+
+    /// Consumes a pending tunnel-keepalive request.
+    pub fn take_keepalive_requested(&self) -> bool {
+        self.keepalive_requested.swap(false, Ordering::Relaxed)
     }
 
     /// Signals that one or more messages have been drained from the session's
@@ -2163,7 +2262,7 @@ pub(crate) async fn run_session_io(
     send_mask: &mut SipLenMask,
     recv_mask: SipLenMask,
     rx: &mut mpsc::Receiver<I2npOutbound>,
-    inbound_tx: Option<mpsc::Sender<InboundI2np>>,
+    inbound_tx: Option<InboundSender>,
     peer_ri_tx: Option<mpsc::Sender<(VerifiedRouterInfo, bool)>>,
     our_ri: Option<Vec<u8>>,
     is_outgoing: bool,
@@ -2186,7 +2285,9 @@ pub(crate) async fn run_session_io(
     // the session on the next frame.
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, read_half);
-    let (frame_tx, mut frame_rx) = mpsc::channel::<Result<Vec<u8>>>(READ_AHEAD_FRAMES);
+    let read_ahead_budget = Arc::new(tokio::sync::Semaphore::new(READ_AHEAD_MAX_BYTES));
+    let (frame_tx, mut frame_rx) =
+        mpsc::channel::<Result<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)>>(READ_AHEAD_FRAMES);
     // The guard is held for the whole loop, so the reader is aborted on every return
     // path.
     let _reader_guard = AbortOnDrop(tokio::spawn(async move {
@@ -2194,7 +2295,12 @@ pub(crate) async fn run_session_io(
         loop {
             match read_frame_obfs(&mut reader, &mut mask).await {
                 Ok(frame) => {
-                    if frame_tx.send(Ok(frame)).await.is_err() {
+                    let cost = frame.len().clamp(1, READ_AHEAD_MAX_BYTES) as u32;
+                    let Ok(permit) = Arc::clone(&read_ahead_budget).acquire_many_owned(cost).await
+                    else {
+                        break;
+                    };
+                    if frame_tx.send(Ok((frame, permit))).await.is_err() {
                         break; // The session loop has gone; this reader has nothing left to feed.
                     }
                 }
@@ -2268,7 +2374,24 @@ pub(crate) async fn run_session_io(
     loop {
         tokio::select! {
             maybe = rx.recv() => {
-                let Some(ob) = maybe else { break };
+                let Some(ob) = maybe else {
+                    // The router evicted or replaced this session and dropped its
+                    // last sender: inform the peer cleanly and tear down the socket.
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        send_termination(
+                            &mut write_half,
+                            &send_cipher,
+                            &mut send_seq,
+                            send_mask,
+                            recv_frames,
+                            2,
+                        ),
+                    )
+                    .await;
+                    debug!(recv_frames, "NTCP2: session channel closed, sent Termination(2)");
+                    return Ok(());
+                };
                 last_activity = Instant::now();
                 // Several I2NP messages are packed into one frame, as the reference
                 // send path does, so that one AEAD tag, one padding block and one
@@ -2363,7 +2486,32 @@ pub(crate) async fn run_session_io(
                 }
             }
             _ = idle_check.tick() => {
-                if last_activity.elapsed() >= idle_timeout {
+                let idle_elapsed = last_activity.elapsed();
+                if backlog.take_keepalive_requested() && idle_elapsed >= Duration::from_secs(75) {
+                    // A live tunnel is still bound to this NTCP2 peer: send a
+                    // protocol-legal Padding-only frame so neither side drops
+                    // the session mid-tunnel at the 120 s idle cliff.
+                    let _write = BacklogWriteGuard::new(backlog);
+                    let mut ka_buf = Vec::with_capacity(FRAME_LEN_SLOT + 24);
+                    ka_buf.extend_from_slice(&[0u8; FRAME_LEN_SLOT]);
+                    if send_buffered_frame(
+                        &mut write_half,
+                        &send_cipher,
+                        &mut send_seq,
+                        send_mask,
+                        &mut ka_buf,
+                        &mut padding,
+                        16,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        last_activity = Instant::now();
+                        debug!(recv_frames, "NTCP2: sent tunnel keepalive padding frame");
+                        continue;
+                    }
+                }
+                if idle_elapsed >= idle_timeout {
                     // The reference idle timeout informs the peer
                     // (valid frames received plus reason 2) and then
                     // closes the session.
@@ -2382,8 +2530,8 @@ pub(crate) async fn run_session_io(
             }
             frame = frame_rx.recv() => {
                 let Some(inbound) = frame else { break };
-                let mut enc = match inbound {
-                    Ok(enc) => enc,
+                let (mut enc, _read_ahead_permit) = match inbound {
+                    Ok(pair) => pair,
                     Err(e) => {
                         // A clean TCP close or reset is a normal session
                         // end under the specification.
@@ -2448,19 +2596,14 @@ pub(crate) async fn run_session_io(
                 }
                 recv_frames = recv_frames.wrapping_add(1);
 
-                for block in {
-                    // A malformed block no longer kills the session: the reference implementations
-                    // log an unexpected block length, leave the frame, and treat the parse error as
-                    // non-fatal. Blocks parsed before the malformed one still take effect.
-                    let (frame_blocks, frame_err) = blocks::parse_blocks_lenient(plain);
-                    if let Some(e) = &frame_err {
-                        NTCP2_FRAMING_ERRORS.fetch_add(1, Ordering::Relaxed);
-                        warn!(error = %e, "NTCP2: malformed block in data frame ignored");
-                    }
-                    frame_blocks
-                } {
+                let (frame_blocks, frame_err) = blocks::parse_blocks_lenient_ref(plain);
+                if let Some(e) = &frame_err {
+                    NTCP2_FRAMING_ERRORS.fetch_add(1, Ordering::Relaxed);
+                    warn!(error = %e, "NTCP2: malformed block in data frame ignored");
+                }
+                for block in frame_blocks {
                     match block {
-                        Block::DateTime(ts) => {
+                        blocks::BlockRef::DateTime(ts) => {
                             if (ts as u64).abs_diff(now_secs()) > NTCP2_CLOCK_SKEW {
                                 // A clock skew beyond the limit ends the session
                                 // with the reference clock-skew termination.
@@ -2477,7 +2620,7 @@ pub(crate) async fn run_session_io(
                                 return Ok(());
                             }
                         }
-                        Block::RouterInfo { flag, router_info } => {
+                        blocks::BlockRef::RouterInfo { flag, router_info } => {
                             debug!(len = router_info.len(), "NTCP2: received RouterInfo block");
                             if router_info.len() > MAX_ROUTER_INFO_BLOCK {
                                 // A data-phase RouterInfo block longer than the
@@ -2499,7 +2642,7 @@ pub(crate) async fn run_session_io(
                             // repeating the check. Bit 0 of the flag is the flood
                             // request.
                             if let Some(tx) = &peer_ri_tx {
-                                match RouterInfo::deserialize(&router_info)
+                                match RouterInfo::deserialize(router_info)
                                     .and_then(|ri| {
                                         ri.verify_seal()
                                             .ok_or_else(|| "signature invalid".to_string())
@@ -2516,8 +2659,8 @@ pub(crate) async fn run_session_io(
                                 }
                             }
                         }
-                        Block::I2np(body) => {
-                            match I2npMessage::decode_ntcp2(&body) {
+                        blocks::BlockRef::I2np(body) => {
+                            match I2npMessage::decode_ntcp2(body) {
                                 Ok((msg, msg_id, exp_secs)) => {
                                     let exp_ms = (exp_secs as u64) * 1000;
                                     let now_ms = SystemTime::now()
@@ -2528,14 +2671,13 @@ pub(crate) async fn run_session_io(
                                         NTCP2_INBOUND_DROPPED.fetch_add(1, Ordering::Relaxed);
                                         debug!(msg_id, "drop expired I2NP message");
                                     } else if let Some(tx_in) = &inbound_tx {
-                                        if tx_in
+                                        if !tx_in
                                             .send(InboundI2np {
                                                 msg,
                                                 msg_id,
                                                 exp_ms,
                                             })
                                             .await
-                                            .is_err()
                                         {
                                             // The router's inbound receiver has gone away
                                             // (shutdown), so the message is lost either way.
@@ -2550,7 +2692,7 @@ pub(crate) async fn run_session_io(
                                 }
                             }
                         }
-                        Block::Termination { reason, .. } => {
+                        blocks::BlockRef::Termination { reason, .. } => {
                             debug!(
                                 reason,
                                 name = blocks::termination_reason_name(reason),
@@ -2558,7 +2700,9 @@ pub(crate) async fn run_session_io(
                             );
                             return Ok(());
                         }
-                        Block::Padding(_) | Block::Options(_) | Block::Unknown(..) => {
+                        blocks::BlockRef::Padding(_)
+                        | blocks::BlockRef::Options(_)
+                        | blocks::BlockRef::Unknown(..) => {
                             // Padding, options and unknown blocks are ignored, as the specification
                             // requires.
                         }
@@ -2629,9 +2773,9 @@ where
         return Err(anyhow::anyhow!("frame buffer is missing the length slot"));
     };
     // The trailing padding block follows the reference rule: 6 % of the frame, a
-    // 256-byte floor, and a randomized amount in 0..=cap.
-    let pad = padding.block(plain_len, pad_room);
-    buf.extend_from_slice(&pad);
+    // 256-byte floor, and a randomized amount in 0..=cap, appended straight into
+    // `buf` without allocating a temporary Vec per frame.
+    padding.append_block(buf, plain_len, pad_room);
     let nonce = make_data_nonce(*send_seq);
     *send_seq += 1;
     let tag = cipher

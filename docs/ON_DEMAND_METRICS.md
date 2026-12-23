@@ -75,7 +75,7 @@ Returns status metadata for all nine profiling groups, together with any request
 
 **Valid `groups` names:** `transit`, `dispatch_latency`, `bandwidth`, `builds`, `transport`, `streaming`, `client_proxy`, `netdb`, `crypto`.
 
-**Valid `include_state` names:** `forward_queue`, `netdb_age`, `netdb_memory`, `ssu2_send_queue`, `ssu2_mtu`, `streaming_outbox`, `streaming_mtu`, `profiling_summary`, `tunnels`.
+**Valid `include_state` names:** `forward_queue`, `netdb_age`, `netdb_memory`, `ssu2_send_queue`, `ssu2_mtu`, `streaming_outbox`, `streaming_mtu`, `profiling_summary`, `tunnels`, `dial_dispatcher`.
 
 **Response (`200 OK`):**
 ```json
@@ -288,13 +288,13 @@ Shared nested object formats:
   - `dropped_expired` by deadline origin: `expired_at_enqueue`, `expired_i2np_in_queue`, `expired_local_hold`;
   - by pipeline stage: `expired_stage_pop`, `expired_stage_drain`;
   - by tunnel role: `expired_role_participant`, `expired_role_gateway`, `expired_role_endpoint`, `expired_role_build_relay`;
-  - `refused_send` by root cause: `refused_send_no_session_transit`, `refused_send_obep_netdb_miss`, `refused_send_dial_queue_full`, `refused_send_transport_err`, `refused_send_timeout`.
+  - `refused_send` by root cause: `refused_send_no_session_transit`, `refused_send_obep_netdb_miss`, `refused_send_peer_unreachable`, `refused_send_dial_backoff`, `refused_send_expired_before_queue`, `refused_send_dial_queue_full`, `refused_send_transport_err`, `refused_send_timeout`.
 - **`transit_dial_queue`** (`TransitPendingSnapshot`, `pending_transit_sends` 128 peers × 8 messages):
-  - instantaneous backlog: `pending_peers`, `pending_messages`;
-  - admission and eviction: `queued`, `refused_expired`, `refused_per_peer_cap`, `evicted_peers`, `evicted_messages`, `expired_on_prune`, `expired_on_sweep`, `late_session_flushed`;
-  - flush outcomes upon session establishment (`flush_pending`): `flushed_sent`, `flushed_expired_before_limiter`, `flushed_expired_in_limiter`, `flushed_requeued`, `flushed_requeue_dropped`, `flushed_closed_dropped`.
-- **`dial_dispatcher`** (`DialDispatcherSnapshot`, `DIAL_PARALLELISM = 12`):
-  - `active_dials`, `demand_enqueued`, `demand_deduped`, `demand_dropped_backlog`, `skipped_has_session`, `skipped_in_flight`, `skipped_unreachable`, `deferred_no_slot`, `dial_started`, `dial_succeeded`, `dial_failed`, `dial_timeout`, `demand_wait_count`, `demand_wait_mean_ms`, `demand_wait_max_ms`, `dial_connect_count`, `dial_connect_mean_ms`, `dial_connect_max_ms`.
+  - instantaneous backlog: `pending_peers`, `pending_messages`, `in_flush`;
+  - admission and eviction: `demand_total` (counted before `is_unreachable` pre-filtering), `queued`, `refused_expired`, `refused_per_peer_cap`, `evicted_peers`, `evicted_messages`, `expired_on_prune`, `expired_on_sweep`, `late_session_flushed`;
+  - flush outcomes upon session establishment (`flush_pending`): `flushed_sent`, `flushed_expired_before_limiter`, `flushed_expired_in_limiter`, `flushed_requeued`, `flushed_requeue_dropped`, `flushed_closed_dropped`, `build_rollbacks` (accepted transit tunnels and Proposal 168 reservations rolled back when their `BuildRelay` dropped before reaching a transport channel).
+- **`dial_dispatcher`** (`DialDispatcherSnapshot`, adaptive pool `12..=48` with separate SSU2 quota):
+  - `active_dials`, `demand_enqueued`, `demand_deduped`, `demand_dropped_backlog`, `skipped_has_session`, `skipped_in_flight`, `skipped_unreachable`, `skipped_soft_backoff`, `skipped_already_connected`, `skipped_no_candidate`, `deferred_no_slot`, `local_waited_in_flight`, `dropped_expired_before_dial`, `dropped_low_slack`, `dial_started`, `dial_succeeded`, `dial_failed`, `dial_timeout`, `dial_budget_cancelled`, `dial_half_open_limited`, `half_open_hits`, `dial_ok_rtt_count`, `dial_ok_rtt_mean_ms`, `mode_switches_lifo`, `concurrency_inc`, `concurrency_dec`, `fallback_ntcp2_to_ssu2_ok`, `fallback_ssu2_to_ntcp2_ok`, `demand_wait_count`, `demand_wait_mean_ms`, `demand_wait_max_ms`, `demand_wait_local_count`, `demand_wait_local_mean_ms`, `demand_wait_local_max_ms`, `demand_wait_transit_count`, `demand_wait_transit_mean_ms`, `demand_wait_transit_max_ms`, `dial_connect_count`, `dial_connect_mean_ms`, `dial_connect_max_ms`.
 
 ### 4.2. `dispatch_latency` — Inbound I2NP Dispatcher Waits
 - **`inbound_dispatch`**: three traffic classes (`data`, `control`, `client_local`), each exposing:
@@ -366,6 +366,7 @@ Fetched on demand via `GET /api/diagnostics?include_state=...` without enabling 
 | **`streaming_mtu`** | Active stream MTU aggregates: `destinations`, `local_{min,max}`, `open_streams`, `established_streams`, `pending_streams`, `terminating_streams`, `effective_{min,avg,max}`, `peer_limited_streams`, `remote_min`. |
 | **`profiling_summary`** | Peer profile summary (`PeerProfiles::stats_with_active`): `total_peers`, `connected_peers`, `reliable_peers`, `avg_rtt_ms`, `total_tunnel_successes`, `total_tunnel_failures`. |
 | **`tunnels`** | Strictly aggregate tunnel summary (**no `tunnel_id` or `pool`**): `active_in`, `active_out`, `pending`, `transit`, `inbound_suspect`, `outbound_suspect`, `inbound_received_msgs`, `inbound_delivered_msgs`, `inbound_received_kb`, `outbound_sent_msgs`, `outbound_send_failed`. |
+| **`dial_dispatcher`** | Live Category 3 state of the adaptive dial pool and both pending queues: `target_concurrency`, `active_dials`, `active_ssu2_dials`, `ssu2_quota_limit`, `transit_queue_mode`, `pending_demand_{local,transit,warmup,unique_peers}`, `pending_local_{peers,messages,live_messages}`, `pending_transit_{peers,messages,live_messages}`, `transit_in_flush`, `ssu2_outbound_half_open`, `ssu2_half_open_limit`. |
 
 ---
 

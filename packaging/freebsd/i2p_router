@@ -16,6 +16,7 @@ load_rc_config "${name}"
 : "${i2p_router_group:=_i2prs}"
 : "${i2p_router_data_dir:=/var/db/i2p-rs}"
 : "${i2p_router_chdir:=/usr/local/share/i2p-router}"
+: "${i2p_router_limits:=-n 16384}"
 
 pidfile="/var/run/i2p-router/${name}.pid"
 child_pidfile="/var/run/i2p-router/${name}.child.pid"

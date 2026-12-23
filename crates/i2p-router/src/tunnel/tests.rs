@@ -875,6 +875,7 @@ mod core_tests {
                     generation: 1,
                     deadline_ms: now + FORWARD_HOLD_MAX_MS,
                     enqueued: std::time::Instant::now(),
+                    rollback: None,
                 };
                 assert_eq!(
                     g.push(item, now, &m.forward.counters),
@@ -5174,7 +5175,14 @@ mod core_tests {
             0,
             "a transit delivery must never pollute the local dial queue"
         );
-        assert_eq!(creq_rx.try_recv(), Ok(peer), "the delivery asks for a dial");
+        assert_eq!(
+            creq_rx.try_recv(),
+            Ok(crate::context::DialRequest {
+                peer,
+                class: crate::context::DialClass::Transit,
+            }),
+            "the delivery asks for a transit dial"
+        );
 
         // At the participant, in the same situation, the cell is refused and queued
         // nowhere.
@@ -5231,6 +5239,7 @@ mod core_tests {
                 generation: 1,
                 deadline_ms: at_ms + FORWARD_HOLD_MAX_MS,
                 enqueued: std::time::Instant::now(),
+                rollback: None,
             }
         }
         let now = 10_000u64;
@@ -5286,6 +5295,7 @@ mod core_tests {
                 generation: 1,
                 deadline_ms: at_ms + FORWARD_HOLD_MAX_MS,
                 enqueued: std::time::Instant::now(),
+                rollback: None,
             }
         }
         let now = 20_000u64;
@@ -6429,6 +6439,7 @@ mod core_tests {
                     generation: 1,
                     deadline_ms: now + FORWARD_HOLD_MAX_MS,
                     enqueued: std::time::Instant::now(),
+                    rollback: None,
                 };
                 match g.push_sharded(item, now, &q.counters, true) {
                     Ok(ForwardOutcome::Queued) => filled += 1,
@@ -7081,6 +7092,7 @@ mod core_tests {
                         generation: 1,
                         deadline_ms: now + FORWARD_HOLD_MAX_MS,
                         enqueued: std::time::Instant::now(),
+                        rollback: None,
                     };
                     let shard = q.shard(&peer);
                     let mut g = shard.lock().unwrap_or_else(|e| e.into_inner());
@@ -7890,5 +7902,237 @@ mod core_tests {
             .await;
         assert_eq!(pruned_shutdown, 1);
         assert_eq!(mgr.remaining_tunnels_for_shutdown().await, (0, 0, 0, 0, 0));
+    }
+
+    /// ForwardQueue must refuse an `is_unreachable` peer before entering the
+    /// transit dial queue (without incrementing `dial_queued`), while counting
+    /// `demand_total` prior to the filter and still delivering if a live session
+    /// exists.
+    #[cfg(feature = "spec-tunnels")]
+    #[tokio::test]
+    async fn forward_queue_refuses_unreachable_peer_without_inflating_dial_queued() {
+        let _diag = i2p_metrics::diag::test_support::DiagScopeGuard::with_exact_mask(
+            i2p_metrics::DiagGroup::Transit.bit(),
+        );
+        let ctx = build_test_ctx();
+        let fq = Arc::new(ForwardQueue::default());
+        let transit = Arc::new(ShardedTransit::default());
+        let dial_queued = Arc::new(AtomicU64::new(0));
+        let send_failed = Arc::new(AtomicU64::new(0));
+        let obep = Arc::new(ObepMissBook::default());
+        let sink = fq.sink(&ctx, &transit, &dial_queued, &send_failed, &obep);
+
+        let peer = [0xB7u8; 32];
+        ctx.profiles().set_unreachable(&peer, true).await;
+
+        assert_eq!(
+            fq.enqueue(
+                Arc::clone(&sink),
+                peer,
+                sink_filler(),
+                ForwardRole::BuildRelay,
+                0,
+                0,
+            ),
+            ForwardOutcome::Queued
+        );
+
+        for _ in 0..80 {
+            if send_failed.load(Ordering::Relaxed) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(dial_queued.load(Ordering::Relaxed), 0);
+        assert_eq!(ctx.transit_pending_count(), 0);
+        let d = fq.counters.diag.snapshot();
+        assert_eq!(d.refused_send_peer_unreachable, 1);
+        let tp = ctx.transit_pending_stats();
+        assert_eq!(tp.demand_total, 1, "demand_total must count before unreachable filter");
+        assert_eq!(tp.queued, 0);
+
+        // If a live session exists for that same peer, the message is delivered normally.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        ctx.register_session(peer, tx).await;
+        assert_eq!(
+            fq.enqueue(
+                Arc::clone(&sink),
+                peer,
+                sink_filler(),
+                ForwardRole::BuildRelay,
+                0,
+                0,
+            ),
+            ForwardOutcome::Queued
+        );
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("delivered over live session");
+        assert!(got.is_some());
+    }
+
+    /// Regression: `ShardedTransit::remove_if_generation` never removes a newer
+    /// incarnation reusing the same `tunnel_id` and preserves its Proposal 168
+    /// `reserved_bw_kbps`.
+    #[cfg(feature = "spec-tunnels")]
+    #[tokio::test]
+    async fn remove_if_generation_preserves_reused_tunnel_id_and_prop168_bandwidth() {
+        let transit = ShardedTransit::default();
+        let tid = 0x9911u32;
+        let t1 = TransitTunnel::new_with_prop168(
+            None,
+            [0x11u8; 32],
+            0x9912,
+            [0x21u8; 32],
+            [0x31u8; 32],
+            false,
+            false,
+            transit.fragment_budget(),
+            50,
+            None,
+        );
+        let gen1 = t1.generation;
+        assert!(transit.insert(tid, t1));
+        assert_eq!(transit.reserved_bw_kbps(), 50);
+
+        // Remove gen1 and install gen2 with a different bandwidth reservation.
+        assert!(transit.remove_if_generation(tid, gen1));
+        assert_eq!(transit.reserved_bw_kbps(), 0);
+        assert_eq!(transit.len(), 0);
+
+        let t2 = TransitTunnel::new_with_prop168(
+            None,
+            [0x12u8; 32],
+            0x9913,
+            [0x22u8; 32],
+            [0x32u8; 32],
+            false,
+            false,
+            transit.fragment_budget(),
+            80,
+            None,
+        );
+        let gen2 = t2.generation;
+        assert_ne!(gen1, gen2);
+        assert!(transit.insert(tid, t2));
+        assert_eq!(transit.reserved_bw_kbps(), 80);
+
+        // A late rollback for gen1 must NOT remove gen2 or subtract its 80 KB/s.
+        assert!(!transit.remove_if_generation(tid, gen1));
+        assert_eq!(transit.len(), 1);
+        assert_eq!(transit.reserved_bw_kbps(), 80);
+
+        // Removing gen2 succeeds and frees 80 KB/s cleanly.
+        assert!(transit.remove_if_generation(tid, gen2));
+        assert_eq!(transit.len(), 0);
+        assert_eq!(transit.reserved_bw_kbps(), 0);
+    }
+
+    /// `TunnelManager::reaper_tunnel_peers` pins local outbound first hops, local
+    /// inbound last hops, and both sides of Proposal 168 bandwidth-reserved
+    /// transit tunnels (`reserved_bw_kbps > 0`), while counting all active
+    /// transit tunnel hops for `Utility / Cost` ranking.
+    #[cfg(feature = "spec-tunnels")]
+    #[tokio::test]
+    async fn reaper_tunnel_peers_pins_local_hops_and_prop168_transit_and_counts_hops() {
+        let mgr = TunnelManager::new();
+        let local_out_hop = [0x10u8; 32];
+        let local_in_last_hop = [0x20u8; 32];
+        let prop168_prev = [0x31u8; 32];
+        let prop168_next = [0x32u8; 32];
+        let normal_prev = [0x41u8; 32];
+        let normal_next = [0x42u8; 32];
+
+        {
+            let mut g = mgr.inner.lock().await;
+            g.install_outbound(mk_out_tunnel(501, local_out_hop));
+            let mut in_tun = mk_in_tunnel(502, [0x29u8; 32], 503);
+            in_tun.hops = vec![HopMeta {
+                tunnel_id: 503,
+                next_tunnel_id: 502,
+                peer_key: local_in_last_hop,
+                layer_key: [0; 32],
+                layer_iv_key: [0; 32],
+                version: String::new(),
+            }];
+            install_fixture_inbound(&mut g, in_tun);
+        }
+
+        // Proposal 168 transit tunnel (`reserved_bw_kbps = 64`): both ends pinned + counted.
+        let t_p168 = TransitTunnel::new_with_prop168(
+            Some(prop168_prev),
+            prop168_next,
+            7001,
+            [0x11; 32],
+            [0x22; 32],
+            false,
+            false,
+            mgr.transit.fragment_budget(),
+            64,
+            None,
+        );
+        assert!(mgr.transit.insert(7000, t_p168));
+
+        // Regular transit tunnel (`reserved_bw_kbps = 0`): counted but NOT pinned.
+        let t_norm = TransitTunnel::new_with_prop168(
+            Some(normal_prev),
+            normal_next,
+            7003,
+            [0x33; 32],
+            [0x44; 32],
+            false,
+            false,
+            mgr.transit.fragment_budget(),
+            0,
+            None,
+        );
+        assert!(mgr.transit.insert(7002, t_norm));
+
+        let (pinned, counts) = mgr.reaper_tunnel_peers().await;
+        assert!(pinned.contains(&local_out_hop));
+        assert!(pinned.contains(&local_in_last_hop));
+        assert!(pinned.contains(&prop168_prev));
+        assert!(pinned.contains(&prop168_next));
+        assert!(!pinned.contains(&normal_prev));
+        assert!(!pinned.contains(&normal_next));
+
+        assert_eq!(counts.get(&prop168_prev).copied(), Some(1));
+        assert_eq!(counts.get(&prop168_next).copied(), Some(1));
+        assert_eq!(counts.get(&normal_prev).copied(), Some(1));
+        assert_eq!(counts.get(&normal_next).copied(), Some(1));
+    }
+
+    #[cfg(feature = "spec-tunnels")]
+    #[test]
+    fn sharded_transit_snapshot_top_returns_exact_top_n_and_aggregates() {
+        let transit = ShardedTransit::default();
+        // Insert 2 inactive tunnels (0 messages) and 6 active tunnels with 1..=6 messages.
+        for i in 0u32..8 {
+            let t = TransitTunnel::new_with_prop168(
+                None,
+                [i as u8 + 1; 32],
+                8000 + i,
+                [0x11; 32],
+                [0x22; 32],
+                false,
+                false,
+                transit.fragment_budget(),
+                10,
+                None,
+            );
+            if i >= 2 {
+                for _ in 0..(i - 1) {
+                    t.counters.record(1024);
+                }
+            }
+            assert!(transit.insert(9000 + i, t));
+        }
+
+        let top3 = transit.snapshot_top(3);
+        assert_eq!(top3.inactive, 2);
+        assert_eq!(top3.total_active, 6);
+        assert_eq!(top3.total_reserved_bw_kbps, 80);
+        let msgs: Vec<u64> = top3.active_top.iter().map(|x| x.messages).collect();
+        assert_eq!(msgs, vec![6, 5, 4]);
     }
 }

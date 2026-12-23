@@ -122,6 +122,8 @@ pub(super) fn raw_is_ipv6_family_unavailable(code: i32) -> bool {
     code == 43 || code == 47
 }
 
-pub(super) fn configure_bind_reuse(socket: &Socket) -> io::Result<()> {
-    socket.set_reuse_address(true)
+pub(super) fn configure_bind_reuse(_socket: &Socket) -> io::Result<()> {
+    // UDP has no TIME_WAIT state, so SO_REUSEADDR is unnecessary on UDP
+    // listeners and widens local port-binding exposure.
+    Ok(())
 }

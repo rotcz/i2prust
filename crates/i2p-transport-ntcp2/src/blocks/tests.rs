@@ -144,5 +144,10 @@ mod core_tests {
         assert!(err.is_some(), "the malformed block must be reported");
         // Strict callers are still shown the error, however forgiving the lenient path has been.
         assert!(parse_blocks(&frame).is_err());
+
+        // Borrowed parser must agree 1-to-1 with `parse_blocks_lenient`.
+        let (ref_blocks, ref_err) = parse_blocks_lenient_ref(&frame);
+        assert_eq!(ref_blocks, vec![BlockRef::Padding(4)]);
+        assert!(ref_err.is_some());
     }
 }

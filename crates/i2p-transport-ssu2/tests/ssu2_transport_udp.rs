@@ -12,14 +12,14 @@ use i2p_crypto::sign::sign_bytes;
 use i2p_i2np::msg::{I2npMessage, I2npMessageType};
 use i2p_transport_ssu2::data_phase::{RelayEvent, SSU2_FLAG_IMMEDIATE_ACK_REQUESTED};
 use i2p_transport_ssu2::peer_test::{
-    alice_decide_msg4, bob_decide_msg1, bob_msg4_block, charlie_decide_msg2,
+    alice_decide_msg4, bob_decide_msg1, bob_msg4_block, charlie_decide_msg2_with_policy,
     charlie_msg3_block, peer_test_prefix, peer_test_validate_data1,
     peer_test_validate_data34, BobMsg1Outcome, PeerTestSession,
     PEER_TEST_CODE_ACCEPT, PEER_TEST_CODE_BOB_NO_CHARLIE_AVAILABLE,
 };
 use i2p_transport_ssu2::relay::{
-    alice_relay_outcome, bob_response_block, charlie_intro_outcome, relay_conn_ids,
-    relay_request_data, AliceRelayOutcome, CharlieIntroOutcome, RelayRegistry,
+    alice_relay_outcome_with_policy, bob_response_block, charlie_intro_outcome_with_policy,
+    relay_conn_ids, relay_request_data, AliceRelayOutcome, CharlieIntroOutcome, RelayRegistry,
 };
 use i2p_transport_ssu2::session_spec::SpecState;
 use i2p_transport_ssu2::transport::SpecUdp;
@@ -691,6 +691,8 @@ async fn udp_introduction_and_connect() {
         &[0u8; 64],
         Some(token),
     );
+    tc.set_check_reserved(false);
+    ta.set_check_reserved(false);
     tc.send_hole_punch(a_addr, &alice.intro, dst, src, &block)
         .await
         .unwrap();
@@ -750,6 +752,7 @@ async fn udp_hole_punch_datagram_roundtrip() {
         let (a, b) = relay_conn_ids(nonce);
         (a, b)
     };
+    tc.set_check_reserved(false);
     tc.send_hole_punch(alice_addr, &alice.intro, source_conn, dest_conn, &block)
         .await
         .unwrap();
@@ -868,6 +871,7 @@ async fn udp_out_of_session_peer_test_messages() {
     // For sending, Charlie's engine builds message 6 carrying an Address block.
     let sniff = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
     let sniff_addr = sniff.local_addr().unwrap();
+    tb.set_check_reserved(false);
     let charlie_link = tb
         .open_peer_test_link_remote(nonce, sniff_addr, alice.intro)
         .await;
@@ -1509,12 +1513,13 @@ async fn udp_relay_introduction_loopback() {
     };
     assert_eq!(intro.alice_hash, alice.ident_hash);
     let alice_vk = alice_sk.verifying_key().to_bytes();
-    match charlie_intro_outcome(
+    match charlie_intro_outcome_with_policy(
         &intro,
         &bob.ident_hash,
         &charlie.ident_hash,
         Some(&alice_vk),
         true,
+        false,
     ) {
         CharlieIntroOutcome::Accept { endpoint } => assert_eq!(endpoint, a_addr),
         CharlieIntroOutcome::Reject(code) => panic!("Charlie rejected with code {code}"),
@@ -1546,7 +1551,7 @@ async fn udp_relay_introduction_loopback() {
         panic!("expected RelayResponse at Alice");
     };
     let charlie_vk = charlie_sk.verifying_key().to_bytes();
-    match alice_relay_outcome(&resp, &bob.ident_hash, &charlie_vk) {
+    match alice_relay_outcome_with_policy(&resp, &bob.ident_hash, &charlie_vk, false) {
         AliceRelayOutcome::Accepted { endpoint, token: t } => {
             assert_eq!(endpoint, c_addr);
             assert_eq!(t, token);
@@ -1706,11 +1711,12 @@ async fn udp_peer_test_six_message_flow() {
         .expect("peer test msg 2 at Charlie");
     assert_eq!(ev2.msg, 2);
     assert_eq!(ev2.router_hash, Some(alice.ident_hash));
-    let decision = charlie_decide_msg2(
+    let decision = charlie_decide_msg2_with_policy(
         &ev2,
         &bob.ident_hash,
         Some(&alice_sk.verifying_key().to_bytes()),
         true,
+        false,
         false,
     );
     assert_eq!(decision.code, PEER_TEST_CODE_ACCEPT);

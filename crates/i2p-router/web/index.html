@@ -331,11 +331,11 @@
                             <span class="kpi-value" id="tunnelsUnknownInbound">-</span>
                         </div>
                         <div class="kpi-item">
-                            <span class="kpi-label" title="Outbound messages waiting for transport connection to the first hop peer">Dial queue</span>
+                            <span class="kpi-label" id="tunnelsDialQueuedLabel" title="Messages currently buffered awaiting a transport session (may include entries waiting for expiry sweep; messages already popped for flush are excluded)">Dial queue (now)</span>
                             <span class="kpi-value" id="tunnelsDialQueued">-</span>
                         </div>
                         <div class="kpi-item">
-                            <span class="kpi-label" title="Delivery failures attempting to transmit messages to the first hop peer">First-hop send failures</span>
+                            <span class="kpi-label" id="tunnelsSendFailedLabel" title="Delivery failures attempting to transmit local tunnel messages to the first hop peer (transit refusals shown in tooltip)">First-hop send failures</span>
                             <span class="kpi-value" id="tunnelsSendFailed">-</span>
                         </div>
                     </div>

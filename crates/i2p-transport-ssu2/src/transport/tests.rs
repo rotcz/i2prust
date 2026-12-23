@@ -1692,15 +1692,15 @@ mod send_queue_tests {
             dispatch.dispatch(other, addr, vec![0x11]),
             Dispatched::Queued
         ));
-        let (_, got) = tokio::time::timeout(Duration::from_secs(1), workers[1].recv())
+        let (_, _, got) = tokio::time::timeout(Duration::from_secs(1), workers[1].recv())
             .await
             .expect("delivered without waiting")
             .expect("worker 1 open");
         assert_eq!(got, vec![0x11]);
         // Per-session order is preserved, and the stuck connection's datagrams remain
         // in sequence.
-        assert_eq!(workers[0].recv().await.unwrap().1, vec![0]);
-        assert_eq!(workers[0].recv().await.unwrap().1, vec![1]);
+        assert_eq!(workers[0].recv().await.unwrap().2, vec![0]);
+        assert_eq!(workers[0].recv().await.unwrap().2, vec![1]);
         // When a worker is closed, it hands the datagram back so that it may be handled
         // inline.
         drop(workers.remove(2));
@@ -2207,5 +2207,101 @@ mod stateless_token_tests {
 
         alice_task.abort();
         bob_task.abort();
+    }
+
+    #[tokio::test]
+    async fn abort_pending_handshake_releases_half_open_and_typed_limit_error_downcasts() {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let static_sk = StaticSecret::random();
+        let (alice, _rx) = SpecUdp::new(sock, static_sk, [0x21u8; 32], [0x22u8; 32], vec![1, 2, 3]);
+        // Clamp half-open limit to the minimum of 4 and open 4 blackholed handshakes.
+        alice.set_tuning(60, 600, 4);
+
+        let blackhole = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let bh_addr = blackhole.local_addr().unwrap();
+        let peer_pub = PublicKey::from(&StaticSecret::random());
+        let mut conns = Vec::new();
+        for i in 0..4u8 {
+            let cid = alice
+                .connect(bh_addr, peer_pub, [0x30 + i; 32], [0x40 + i; 32])
+                .await
+                .expect("within limit");
+            let _watch = alice.watch_state(cid).await.expect("watcher installed");
+            conns.push(cid);
+        }
+        assert_eq!(alice.outbound_half_open_stats(), (4, 4));
+
+        // 5th attempt must return typed `HalfOpenLimitReached`.
+        let err = alice
+            .connect(bh_addr, peer_pub, [0x99u8; 32], [0x88u8; 32])
+            .await
+            .expect_err("5th outbound handshake must hit half-open limit");
+        let typed = err
+            .downcast_ref::<HalfOpenLimitReached>()
+            .expect("error must downcast to HalfOpenLimitReached");
+        assert_eq!(typed.limit, 4);
+
+        // Aborting all 4 pending handshakes must release half-open back to 0 cleanly.
+        for cid in conns {
+            assert!(
+                !alice.abort_pending_handshake(cid).await,
+                "unestablished handshake must abort cleanly"
+            );
+            assert!(alice.state(cid).await.is_none());
+        }
+        assert_eq!(alice.outbound_half_open_stats(), (0, 4));
+    }
+
+    #[test]
+    fn fast_retransmit_selects_skipped_packets_and_recovery_epoch_halves_cwnd_once() {
+        let mut unacked = Unacked::default();
+        let old = Instant::now() - Duration::from_millis(80);
+        let fresh = Instant::now();
+        for pkt in 1u32..=6 {
+            unacked.insert(
+                u64::from(pkt),
+                UnackedData {
+                    payload: vec![pkt as u8; 16],
+                    content_blocks: vec![pkt as u8; 8],
+                    pkts: vec![UnackedPkt { num: pkt, len: 16 }],
+                    last_sent: if pkt <= 3 { old } else { fresh },
+                    attempts: 0,
+                    session_gen: 1,
+                    stuck_since: None,
+                },
+            );
+        }
+
+        // Peer acknowledges packets 4..=6, skipping 1..=3.
+        let now = Instant::now();
+        let res = unacked.resolve(&[AckRange { low: 4, high: 6 }], now);
+        assert_eq!(res.released, 3);
+        assert_eq!(res.highest_acked, Some(6));
+
+        // Packets 1, 2, 3 are all >= 3 behind highest_acked=6 (6 - 3 = 3) and older than 20 ms.
+        let cands = unacked.fast_retransmit_candidates(6, now, Duration::from_millis(20), 4);
+        assert_eq!(cands, vec![1, 2, 3]);
+
+        // Cap limit is respected.
+        let capped = unacked.fast_retransmit_candidates(6, now, Duration::from_millis(20), 2);
+        assert_eq!(capped, vec![1, 2]);
+
+        // Recovery epoch ensures cwnd is halved at most once per flight.
+        let mut c = Congestion {
+            window: 64,
+            ..Default::default()
+        };
+        assert!(c.on_fast_loss(6, 10));
+        assert_eq!(c.window, 32);
+        assert!(
+            !c.on_fast_loss(8, 12),
+            "second loss inside same recovery flight must not halve cwnd again"
+        );
+        assert_eq!(c.window, 32);
+        assert!(
+            c.on_fast_loss(11, 15),
+            "loss after recovery_end_pkt starts a new recovery epoch"
+        );
+        assert_eq!(c.window, 16);
     }
 }

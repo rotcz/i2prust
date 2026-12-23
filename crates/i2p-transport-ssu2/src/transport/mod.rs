@@ -177,6 +177,21 @@ pub const INBOUND_HALF_OPEN_PER_IP: usize = 2;
 /// together.
 pub const INBOUND_HALF_OPEN_PER_PREFIX: usize = 8;
 
+/// Returned when an outbound SSU2 handshake cannot start because the local
+/// outbound half-open handshake cap (`ssu2_half_open_limit`) is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HalfOpenLimitReached {
+    pub limit: usize,
+}
+
+impl std::fmt::Display for HalfOpenLimitReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SSU2 half-open session limit reached ({})", self.limit)
+    }
+}
+
+impl std::error::Error for HalfOpenLimitReached {}
+
 /// The engine knobs that may change while it runs -- `ssu2_idle_timeout_secs`,
 /// `ssu2_token_max_age_secs` and `ssu2_half_open_limit` -- are applied from the
 /// configuration at startup and hot-applied from the web console, with defaults
@@ -1549,6 +1564,10 @@ impl Unacked {
     fn resolve(&mut self, ranges: &[AckRange], now: Instant) -> AckResolution {
         let mut out = AckResolution::default();
         for range in ranges {
+            out.highest_acked = Some(
+                out.highest_acked
+                    .map_or(range.high, |prev| prev.max(range.high)),
+            );
             let mut cursor = range.low;
             while cursor <= range.high {
                 let Some((&num, &(seq, len))) = self.by_num.range(cursor..=range.high).next()
@@ -1576,7 +1595,49 @@ impl Unacked {
         }
         out
     }
+
+    /// Selects up to `limit` unacknowledged sequence numbers eligible for
+    /// RFC 5681 / QUIC-style SACK-gap Fast Retransmit: their latest incarnation
+    /// sits at least [`FAST_RETRANSMIT_PKT_GAP`] packet numbers behind
+    /// `highest_acked` and has been in flight for at least `min_age`.
+    fn fast_retransmit_candidates(
+        &self,
+        highest_acked: u32,
+        now: Instant,
+        min_age: Duration,
+        limit: usize,
+    ) -> Vec<u64> {
+        if limit == 0 || highest_acked < FAST_RETRANSMIT_PKT_GAP {
+            return Vec::new();
+        }
+        let cutoff = highest_acked - FAST_RETRANSMIT_PKT_GAP;
+        let mut out = Vec::with_capacity(limit);
+        for (&_num, &(seq, _)) in self.by_num.range(..=cutoff) {
+            if out.len() >= limit {
+                break;
+            }
+            if out.contains(&seq) {
+                continue;
+            }
+            let Some(u) = self.by_seq.get(&seq) else {
+                continue;
+            };
+            if u.attempts >= MAX_DATA_RESENDS {
+                continue;
+            }
+            let latest_num = u.pkts.last().map(|p| p.num).unwrap_or(u32::MAX);
+            if latest_num <= cutoff && now.duration_since(u.last_sent) >= min_age {
+                out.push(seq);
+            }
+        }
+        out
+    }
 }
+
+/// Packet-number threshold for SACK-gap Fast Retransmit (RFC 5681 / QUIC standard).
+const FAST_RETRANSMIT_PKT_GAP: u32 = 3;
+/// Maximum fast retransmits triggered by a single inbound ACK datagram.
+const MAX_FAST_RESENDS_PER_ACK: usize = 4;
 
 /// Per-session congestion state: smoothed RTT, RTO and window size.
 #[derive(Clone, Copy, Debug)]
@@ -1601,6 +1662,9 @@ struct Congestion {
     /// happens under the same shard lock as the window test, so a concurrent sender
     /// already sees it while the AEAD of the first sender runs unlocked.
     reserved: u32,
+    /// End of the current fast-recovery flight (RFC 6582 / QUIC): prevents
+    /// halving `window` more than once for multiple lost packets from the same RTT.
+    recovery_end_pkt: u32,
 }
 
 impl Congestion {
@@ -1646,6 +1710,17 @@ impl Congestion {
         self.ssthresh = halved;
         self.window = halved;
     }
+
+    /// Fast-retransmit loss response bounded to at most one `cwnd` halving per
+    /// in-flight recovery epoch (`highest_acked > recovery_end_pkt`).
+    fn on_fast_loss(&mut self, highest_acked: u32, next_pkt_num: u32) -> bool {
+        if highest_acked <= self.recovery_end_pkt {
+            return false;
+        }
+        self.on_loss();
+        self.recovery_end_pkt = next_pkt_num;
+        true
+    }
 }
 
 impl Default for Congestion {
@@ -1657,6 +1732,7 @@ impl Default for Congestion {
             window: SSU2_MIN_WINDOW_SIZE,
             ssthresh: SSU2_MAX_WINDOW_SIZE,
             reserved: 0,
+            recovery_end_pkt: 0,
         }
     }
 }
@@ -1729,21 +1805,66 @@ enum Dispatched {
     Closed(Vec<u8>),
 }
 
+/// Keyed SipHash-2-4 over a single 64-bit `conn_id`, providing fast (~5 ns)
+/// DoS-resistant pseudorandom lane selection without a per-packet SHA-256.
+#[inline]
+fn siphash24_u64(k0: u64, k1: u64, m: u64) -> u64 {
+    #[inline]
+    fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+        *v0 = v0.wrapping_add(*v1);
+        *v1 = v1.rotate_left(13);
+        *v1 ^= *v0;
+        *v0 = v0.rotate_left(32);
+        *v2 = v2.wrapping_add(*v3);
+        *v3 = v3.rotate_left(16);
+        *v3 ^= *v2;
+        *v0 = v0.wrapping_add(*v3);
+        *v3 = v3.rotate_left(21);
+        *v3 ^= *v0;
+        *v2 = v2.wrapping_add(*v1);
+        *v1 = v1.rotate_left(17);
+        *v1 ^= *v2;
+        *v2 = v2.rotate_left(32);
+    }
+    let mut v0 = k0 ^ 0x736f6d6570736575;
+    let mut v1 = k1 ^ 0x646f72616e646f6d;
+    let mut v2 = k0 ^ 0x6c7967656e657261;
+    let mut v3 = k1 ^ 0x7465646279746573;
+
+    // 8-byte message block `m`, followed by the standard SipHash length block
+    // `(8u64 << 56)`.
+    v3 ^= m;
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    v0 ^= m;
+
+    let b = 8u64 << 56;
+    v3 ^= b;
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    v0 ^= b;
+
+    v2 ^= 0xff;
+    for _ in 0..4 {
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    }
+    v0 ^ v1 ^ v2 ^ v3
+}
+
 /// The lane, receive worker or session shard, chosen for a connection id.
 ///
 /// `conn_id % n` would be attacker-choosable: for an inbound session the peer
 /// picks the connID, so a fixed modulus once let it aim every handshake at one
-/// receive queue and one shard lock. The index is a keyed SHA-256 over a
-/// per-engine random key and the id instead, so the mapping stays uniform and
-/// unpredictable; the input length is fixed, which makes a plain keyed hash a
-/// PRF here without length-extension concern.
+/// receive queue and one shard lock. The index uses keyed SipHash-2-4 over the
+/// per-engine random key and the id instead, keeping the mapping uniform,
+/// unpredictable, and cheap on the per-packet hot path.
+#[inline]
 fn lane_index(key: &[u8; 32], conn_id: u64, n: usize) -> usize {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(key);
-    h.update(conn_id.to_le_bytes());
-    let digest = h.finalize();
-    (u64::from_le_bytes(digest[..8].try_into().unwrap()) as usize) % n.max(1)
+    let k0 = u64::from_le_bytes(key[0..8].try_into().unwrap())
+        ^ u64::from_le_bytes(key[16..24].try_into().unwrap());
+    let k1 = u64::from_le_bytes(key[8..16].try_into().unwrap())
+        ^ u64::from_le_bytes(key[24..32].try_into().unwrap());
+    (siphash24_u64(k0, k1, conn_id) as usize) % n.max(1)
 }
 
 /// The per-engine random lane key (see [`lane_index`]).
@@ -1761,12 +1882,12 @@ fn random_lane_key() -> [u8; 32] {
 /// queue costs only that datagram, which SSU2 retransmits, and the loss is
 /// visible in [`SpecUdp::recv_dropped`].
 struct DatagramDispatch {
-    queues: Vec<mpsc::Sender<(SocketAddr, Vec<u8>)>>,
+    queues: Vec<mpsc::Sender<(u64, SocketAddr, Vec<u8>)>>,
     dropped: Arc<AtomicUsize>,
     lane_key: [u8; 32],
 }
 
-type WorkerRx = mpsc::Receiver<(SocketAddr, Vec<u8>)>;
+type WorkerRx = mpsc::Receiver<(u64, SocketAddr, Vec<u8>)>;
 
 impl DatagramDispatch {
     fn new(
@@ -1776,7 +1897,7 @@ impl DatagramDispatch {
         lane_key: [u8; 32],
     ) -> (Self, Vec<WorkerRx>) {
         let (queues, receivers) = (0..workers.max(1))
-            .map(|_| mpsc::channel::<(SocketAddr, Vec<u8>)>(depth.max(1)))
+            .map(|_| mpsc::channel::<(u64, SocketAddr, Vec<u8>)>(depth.max(1)))
             .unzip();
         (
             Self {
@@ -1797,14 +1918,16 @@ impl DatagramDispatch {
     /// still sees its datagrams in arrival order.
     fn dispatch(&self, conn_id: u64, addr: SocketAddr, datagram: Vec<u8>) -> Dispatched {
         let worker = self.worker_of(conn_id);
-        match self.queues[worker].try_send((addr, datagram)) {
+        match self.queues[worker].try_send((conn_id, addr, datagram)) {
             Ok(()) => Dispatched::Queued,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 trace!(worker, "spec ssu2: receive worker queue full, datagram dropped");
                 Dispatched::Dropped
             }
-            Err(mpsc::error::TrySendError::Closed((_, datagram))) => Dispatched::Closed(datagram),
+            Err(mpsc::error::TrySendError::Closed((_, _, datagram))) => {
+                Dispatched::Closed(datagram)
+            }
         }
     }
 }
@@ -1929,6 +2052,9 @@ struct AckScheduler {
 struct AckScheduleState {
     /// The earliest Ack deadline registered for each connID.
     due: HashMap<u64, Instant>,
+    /// Ordered index `(due, conn_id)` for `O(1)` earliest-deadline peek and
+    /// `O(k log n)` ready-set extraction in `ack_worker`.
+    by_due: std::collections::BTreeSet<(Instant, u64)>,
     /// The deadline the worker sleeps on, `None` while it drains or idles;
     /// registering a later deadline then needs no wakeup.
     watching: Option<Instant>,
@@ -1936,6 +2062,43 @@ struct AckScheduleState {
     /// lock, so a registration and the worker's idle exit cannot lose each
     /// other.
     worker_running: bool,
+}
+
+impl AckScheduleState {
+    fn insert_earlier(&mut self, conn_id: u64, due: Instant) -> bool {
+        if let Some(&cur) = self.due.get(&conn_id) {
+            if cur <= due {
+                return false;
+            }
+            self.by_due.remove(&(cur, conn_id));
+        }
+        self.due.insert(conn_id, due);
+        self.by_due.insert((due, conn_id));
+        true
+    }
+
+    fn remove(&mut self, conn_id: u64) {
+        if let Some(prev) = self.due.remove(&conn_id) {
+            self.by_due.remove(&(prev, conn_id));
+        }
+    }
+
+    fn earliest(&self) -> Option<Instant> {
+        self.by_due.first().map(|(due, _)| *due)
+    }
+
+    fn drain_ready(&mut self, now: Instant) -> Vec<u64> {
+        let mut ready = Vec::new();
+        while let Some(&(due, conn_id)) = self.by_due.first() {
+            if due > now {
+                break;
+            }
+            self.by_due.pop_first();
+            self.due.remove(&conn_id);
+            ready.push(conn_id);
+        }
+        ready
+    }
 }
 
 /// How long the deferred-ACK worker may remain idle before it exits: a
@@ -2326,6 +2489,9 @@ struct AckResolution {
     /// The age of a single, never-resent incarnation, the only unambiguous RTT
     /// sample this ACK set can offer.
     rtt_age: Option<Duration>,
+    /// The highest packet number acknowledged by this ACK set (used for
+    /// SACK-gap Fast Retransmit detection).
+    highest_acked: Option<u32>,
 }
 
 /// Decides how to retransmit one expired datagram (MTU-5b).
@@ -3499,8 +3665,8 @@ impl SpecUdp {
             // Detached: the queues closing ends each worker, which happens as soon as
             // the receive loop, and thus `self`, is dropped.
             tokio::spawn(async move {
-                while let Some((addr, mut datagram)) = rx.recv().await {
-                    me.handle_datagram(addr, &datagram).await;
+                while let Some((conn_id, addr, mut datagram)) = rx.recv().await {
+                    me.handle_datagram_routed(addr, &datagram, conn_id).await;
                     datagram.clear();
                     // `try_send` keeps the pool bounded: a full pool just means the buffer is
                     // dropped and re-allocated later.
@@ -3525,6 +3691,7 @@ impl SpecUdp {
         };
         let mut rx_batch: Vec<(Vec<u8>, SocketAddr)> =
             Vec::with_capacity(crate::batch_io::UDP_BATCH_SIZE);
+        let mut rx_scratch = crate::batch_io::RecvBatchScratch::new();
         loop {
             rx_batch.clear();
             let recv_res = if let Some(v4) = &self.sock_v4 {
@@ -3543,17 +3710,28 @@ impl SpecUdp {
                     }
                 };
                 match from_v4 {
-                    Ok(true) => crate::batch_io::try_recv_batch(v4, &mut rx_batch, &mut pool_rx),
-                    Ok(false) => {
-                        crate::batch_io::try_recv_batch(&self.sock, &mut rx_batch, &mut pool_rx)
-                    }
+                    Ok(true) => crate::batch_io::try_recv_batch(
+                        v4,
+                        &mut rx_batch,
+                        &mut pool_rx,
+                        &mut rx_scratch,
+                    ),
+                    Ok(false) => crate::batch_io::try_recv_batch(
+                        &self.sock,
+                        &mut rx_batch,
+                        &mut pool_rx,
+                        &mut rx_scratch,
+                    ),
                     Err(e) => Err(e),
                 }
             } else {
                 match self.sock.readable().await {
-                    Ok(()) => {
-                        crate::batch_io::try_recv_batch(&self.sock, &mut rx_batch, &mut pool_rx)
-                    }
+                    Ok(()) => crate::batch_io::try_recv_batch(
+                        &self.sock,
+                        &mut rx_batch,
+                        &mut pool_rx,
+                        &mut rx_scratch,
+                    ),
                     Err(e) => Err(e),
                 }
             };
@@ -3562,7 +3740,7 @@ impl SpecUdp {
                 Ok(_) => {
                     let mut batch_bytes = 0u64;
                     let mut batch_pkts = 0u64;
-                    for (datagram, raw_addr) in rx_batch.drain(..) {
+                    for (mut datagram, raw_addr) in rx_batch.drain(..) {
                         batch_bytes += datagram.len() as u64;
                         batch_pkts += 1;
                         let addr = canonical_addr(raw_addr);
@@ -3572,16 +3750,20 @@ impl SpecUdp {
                             Some(conn_id) => {
                                 // Never waits: a full worker queue drops this datagram, counted, since SSU2
                                 // retransmits, instead of stopping the socket for the other workers.
-                                if let Dispatched::Closed(datagram) =
+                                if let Dispatched::Closed(mut datagram) =
                                     dispatch.dispatch(conn_id, addr, datagram)
                                 {
                                     // The worker pool is gone, so the datagram is served inline rather than
                                     // dropped.
-                                    self.handle_datagram(addr, &datagram).await;
+                                    self.handle_datagram_routed(addr, &datagram, conn_id).await;
+                                    datagram.clear();
+                                    let _ = pool_tx.try_send(datagram);
                                 }
                             }
                             None => {
                                 self.handle_datagram(addr, &datagram).await;
+                                datagram.clear();
+                                let _ = pool_tx.try_send(datagram);
                             }
                         }
                     }
@@ -3725,6 +3907,13 @@ impl SpecUdp {
         dest_conn: u64,
         block: &[u8],
     ) -> Result<()> {
+        let target = i2p_core::net::canonical_sockaddr(target);
+        if target.port() == 0
+            || target.ip().is_unspecified()
+            || (self.check_reserved() && is_reserved_range(&target))
+        {
+            return Err(anyhow!("refused hole punch to non-routable endpoint {target}"));
+        }
         let packet_num = rand_u32_nonzero();
         let header = Header::new(
             dest_conn,
@@ -3838,6 +4027,13 @@ impl SpecUdp {
                 l.dest_conn,
             )
         };
+        let remote = i2p_core::net::canonical_sockaddr(remote);
+        if remote.port() == 0
+            || remote.ip().is_unspecified()
+            || (self.check_reserved() && is_reserved_range(&remote))
+        {
+            return Err(anyhow!("refused PeerTest send to non-routable endpoint {remote}"));
+        }
         let datagram = crate::peer_test::build_peer_test_message(
             &peer_intro,
             dest_conn,
@@ -3962,6 +4158,15 @@ impl SpecUdp {
                 i.token.ok_or_else(|| anyhow!("introduction: no token"))?,
             )
         };
+        let addr = i2p_core::net::canonical_sockaddr(addr);
+        if addr.port() == 0
+            || addr.ip().is_unspecified()
+            || (self.check_reserved() && is_reserved_range(&addr))
+        {
+            return Err(anyhow!(
+                "refused introduction connect to non-routable endpoint {addr}"
+            ));
+        }
         let (session, req) = {
             let gl = self.global.lock().await;
             let mut s = SpecSession::initiator(
@@ -4274,10 +4479,9 @@ impl SpecUdp {
         // shards at once). Only *outbound* handshakes count, so a flood of inbound
         // requests cannot block our own dials.
         if self.outbound_half_open_count() >= self.tuning.half_open_limit() {
-            anyhow::bail!(
-                "SSU2 half-open session limit reached ({})",
-                self.tuning.half_open_limit()
-            );
+            return Err(anyhow::Error::new(HalfOpenLimitReached {
+                limit: self.tuning.half_open_limit(),
+            }));
         }
         // A consensus uplink ceiling caps new sessions. The full-range re-probe
         // ticket waits for `Established`, so a dial that never completes cannot
@@ -4493,6 +4697,109 @@ impl SpecUdp {
             Err(SendError::MtuRefused) => Ok(SendAttempt::Refused(msg, header)),
             Err(e) => Err(anyhow::Error::from(e)),
         }
+    }
+
+    /// Zero-latency fast-path coalescing for live bursts from the session pump:
+    /// packs adjacent small I2NP messages that are already ready into a single
+    /// MTU-sized SSU2 Data datagram (cutting UDP syscalls and AEAD overhead)
+    /// whenever the congestion window is open, falling back to
+    /// [`Self::send_with_header_or_return`] for oversized or gated messages.
+    ///
+    /// Returns any suffix of messages that were locally refused because the send
+    /// queue hit its hard bound (empty `Vec` means all messages were accepted).
+    pub async fn send_batch_with_headers_or_return(
+        &self,
+        conn_id: u64,
+        mut items: Vec<(I2npMessage, Option<(u32, u64)>)>,
+    ) -> Result<Vec<(I2npMessage, Option<(u32, u64)>)>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() == 1 {
+            let (msg, header) = items.pop().unwrap();
+            return match self.send_with_header_or_return(conn_id, msg, header).await? {
+                SendAttempt::Accepted => Ok(Vec::new()),
+                SendAttempt::Refused(m, h) => Ok(vec![(m, h)]),
+            };
+        }
+
+        let now_ms = epoch_ms();
+        let (gate_blocked, avail) = {
+            let mut guard = self.shard(conn_id).lock().await;
+            let g = &mut *guard;
+            let Some(session) = g.registry.by_conn_mut(conn_id) else {
+                return Err(anyhow!("no spec session {:#x}", conn_id));
+            };
+            if matches!(session.state, SpecState::Closing | SpecState::Closed) {
+                return Err(SendError::SessionGone.into());
+            }
+            self.apply_session_mtu_cap(session);
+            let max_payload = session.max_payload;
+            let header_len = session.header_overhead_for_budget(max_payload);
+            (
+                Self::send_gate_blocked(g, conn_id),
+                max_payload.saturating_sub(header_len),
+            )
+        };
+
+        let mut remaining = std::collections::VecDeque::from(items);
+        if !gate_blocked && avail > 0 && !self.take_refuse_next_send() {
+            let mut packed_blocks = Vec::with_capacity(avail.min(1500));
+            let mut packed_items: Vec<(I2npMessage, Option<(u32, u64)>)> =
+                Vec::with_capacity(MAX_COALESCED_BLOCKS);
+            while packed_items.len() < MAX_COALESCED_BLOCKS {
+                let Some((msg, header)) = remaining.pop_front() else {
+                    break;
+                };
+                let (msg_id, exp) = match header {
+                    Some((mid, exp_ms)) => (mid, wire_expiration(exp_ms, now_ms)),
+                    None => (
+                        rand_u32_nonzero(),
+                        wire_expiration(now_ms + 10_000, now_ms),
+                    ),
+                };
+                let blk = i2np_block(&msg.encode_ntcp2(msg_id, exp));
+                if packed_blocks.len() + blk.len() > avail {
+                    remaining.push_front((msg, header));
+                    break;
+                }
+                packed_blocks.extend_from_slice(&blk);
+                packed_items.push((msg, header));
+            }
+            if packed_items.len() >= 2 {
+                match self
+                    .send_blocks_flags(conn_id, &packed_blocks, true, 0)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(SendError::TooLarge | SendError::MtuRefused) => {
+                        // Nothing reached the wire: put packed items back at the head
+                        // in order so the regular per-message path handles them.
+                        for item in packed_items.into_iter().rev() {
+                            remaining.push_front(item);
+                        }
+                    }
+                    Err(e) => return Err(anyhow::Error::from(e)),
+                }
+            } else {
+                for item in packed_items.into_iter().rev() {
+                    remaining.push_front(item);
+                }
+            }
+        }
+
+        while let Some((msg, header)) = remaining.pop_front() {
+            match self.send_with_header_or_return(conn_id, msg, header).await? {
+                SendAttempt::Accepted => {}
+                SendAttempt::Refused(m, h) => {
+                    let mut refused = Vec::with_capacity(remaining.len() + 1);
+                    refused.push((m, h));
+                    refused.extend(remaining);
+                    return Ok(refused);
+                }
+            }
+        }
+        Ok(Vec::new())
     }
 
     /// Queues one message behind the congestion gate, enforcing the explicit bound:
@@ -5595,12 +5902,20 @@ impl SpecUdp {
         g.registry.by_conn(conn_id).map(|s| s.state)
     }
 
+    /// Returns `(outbound_half_open_count, effective_half_open_limit)` for live
+    /// Category 3 state reporting.
+    pub fn outbound_half_open_stats(&self) -> (usize, usize) {
+        (
+            self.outbound_half_open_count(),
+            self.tuning.half_open_limit(),
+        )
+    }
+
     /// Subscribes to a session's state transitions.
     ///
-    /// The returned receiver starts at the session's *current* state, so a dialer
-    /// cannot miss the establishment that happened between `connect` and this call.
-    /// Publishes come from the datagram path and from `tick()`, everywhere the
-    /// engine can change or drop a session.
+    /// The returned receiver starts at the session's *current* state, and re-checks
+    /// the shard after registering the watcher so a transition between reading the
+    /// initial state and installing the sender can never be missed.
     ///
     /// Returns `None` when the session is unknown (it was already reaped); the
     /// caller should then re-check `state()` and give up or retry.
@@ -5613,7 +5928,54 @@ impl SpecUdp {
         // Lock order: one shard, released, then `state_watch`; `publish_state` takes
         // only `state_watch`, so there is no cycle.
         self.state_watch.lock().await.insert(conn_id, tx);
+        // Re-check after installing the watcher to close the transition window.
+        let latest = {
+            let g = self.shard(conn_id).lock().await;
+            g.registry.by_conn(conn_id).map(|s| s.state)
+        };
+        match latest {
+            Some(st) if st != current => {
+                self.publish_state(conn_id, st).await;
+            }
+            None => {
+                self.publish_state(conn_id, SpecState::Closed).await;
+            }
+            _ => {}
+        }
         Some(rx)
+    }
+
+    /// Aborts a non-established outbound handshake cleanly: removes its watcher,
+    /// stops pending handshake retransmissions, releases its half-open accounting
+    /// exactly once, and cleans up `conn_of` only if it still points to `conn_id`.
+    ///
+    /// Returns `true` if the session had already raced to [`SpecState::Established`]
+    /// (leaving it intact so the caller can register it); returns `false` otherwise.
+    pub async fn abort_pending_handshake(&self, conn_id: u64) -> bool {
+        self.state_watch.lock().await.remove(&conn_id);
+        let removed_addr = {
+            let mut g = self.shard(conn_id).lock().await;
+            if g.registry
+                .by_conn(conn_id)
+                .is_some_and(|s| s.state == SpecState::Established)
+            {
+                return true;
+            }
+            if g.pending.remove(&conn_id).is_some() {
+                self.half_open_close(conn_id);
+            }
+            g.registry.remove_by_conn(conn_id);
+            g.activity.remove(&conn_id);
+            g.congestion.remove(&conn_id);
+            g.addr_of.remove(&conn_id)
+        };
+        if let Some(addr) = removed_addr {
+            let mut global = self.global.lock().await;
+            if global.conn_of.get(&addr) == Some(&conn_id) {
+                global.conn_of.remove(&addr);
+            }
+        }
+        false
     }
 
     /// Broadcasts a session state to its watcher, if any. Called after the transport
@@ -5647,12 +6009,9 @@ impl SpecUdp {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let mut wake = false;
-            if !st.due.get(&conn_id).is_some_and(|cur| *cur <= due) {
-                st.due.insert(conn_id, due);
-                if st.watching.is_none_or(|w| due < w) {
-                    st.watching = Some(due);
-                    wake = true;
-                }
+            if st.insert_earlier(conn_id, due) && st.watching.is_none_or(|w| due < w) {
+                st.watching = Some(due);
+                wake = true;
             }
             let spawn = !st.worker_running;
             if spawn {
@@ -5681,7 +6040,7 @@ impl SpecUdp {
                     .state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                st.due.values().copied().min()
+                st.earliest()
             };
             let Some(next) = next else {
                 {
@@ -5735,17 +6094,7 @@ impl SpecUdp {
                     .state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let now = Instant::now();
-                let ready: Vec<u64> = st
-                    .due
-                    .iter()
-                    .filter(|(_, due)| **due <= now)
-                    .map(|(conn_id, _)| *conn_id)
-                    .collect();
-                for conn_id in &ready {
-                    st.due.remove(conn_id);
-                }
-                ready
+                st.drain_ready(Instant::now())
             };
             for conn_id in ready {
                 self.flush_deferred_ack(conn_id).await;
@@ -6280,7 +6629,7 @@ impl SpecUdp {
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            st.due.remove(&conn);
+            st.remove(conn);
         }
         self.publish_state(conn, SpecState::Closed).await;
         let mut gl = self.global.lock().await;
@@ -6299,6 +6648,21 @@ impl SpecUdp {
         let Some(conn_id) = unmask_conn_id(&self.own_intro, datagram) else {
             return false;
         };
+        self.handle_datagram_routed(addr, datagram, conn_id).await
+    }
+
+    /// Internal fast path used by the receive workers after `run()` has already
+    /// unmasked `conn_id`, avoiding duplicate ChaCha20 header unmasking and a
+    /// redundant shard lock acquisition on established sessions.
+    async fn handle_datagram_routed(
+        &self,
+        addr: SocketAddr,
+        datagram: &[u8],
+        conn_id: u64,
+    ) -> bool {
+        if datagram.len() < 32 {
+            return false;
+        }
         let now_ms = epoch_ms();
         // The scanner timers keep to the monotonic clock.
         let now_mono_ms = monotonic_ms();
@@ -6308,12 +6672,20 @@ impl SpecUdp {
         // endpoint (pending outgoing sessions), because those messages are masked
         // with the *responder's* intro key.
         //
-        // The shard is resolved before any state is touched and at most one lock is
-        // held at a time (`global` for the endpoint index, then the session shard,
-        // never nested the other way).
-        let mut route: Option<u64> = {
-            let g = self.shard(conn_id).lock().await;
-            g.registry.by_conn(conn_id).map(|_| conn_id)
+        // Fast path: keep the shard guard held when `conn_id` is already in this
+        // shard so established data packets acquire the shard lock once instead of
+        // twice. On a miss, release the shard guard BEFORE touching `global` to
+        // preserve the strict lock order (`global` -> shard, never reversed).
+        let mut direct_guard = Some(self.shard(conn_id).lock().await);
+        let mut route: Option<u64> = if direct_guard
+            .as_ref()
+            .and_then(|g| g.registry.by_conn(conn_id))
+            .is_some()
+        {
+            Some(conn_id)
+        } else {
+            direct_guard = None;
+            None
         };
         if route.is_none() {
             let candidate = { self.global.lock().await.conn_of.get(&addr).copied() };
@@ -6330,6 +6702,7 @@ impl SpecUdp {
                     .unwrap_or(false);
                 if live {
                     route = Some(k);
+                    direct_guard = Some(g);
                 }
             }
         }
@@ -6343,6 +6716,7 @@ impl SpecUdp {
             // shard lock is released.
             let mut migrated_to: Option<(u64, SocketAddr)> = None;
             let mut send_queue_woke = false;
+            let mut fast_resends: Vec<RtoResend> = Vec::new();
             // The earliest deferred-ACK deadline this datagram registered with the
             // persistent scheduler is kept here.
             let mut deferred_ack_due: Option<Instant> = None;
@@ -6357,7 +6731,10 @@ impl SpecUdp {
             // engine-wide mutex per packet).
             let prev_state;
             {
-                let mut guard = self.shard(key).lock().await;
+                let mut guard = match direct_guard.take() {
+                    Some(g) => g,
+                    None => self.shard(key).lock().await,
+                };
                 let g = &mut *guard;
                 {
                     let confirm_mtu = self.confirm_mtu_for(addr.is_ipv6());
@@ -6595,10 +6972,12 @@ impl SpecUdp {
                             let mut acked = 0u32;
                             let mut rtt_sample: Option<f64> = None;
                             let mut max_acked_payload = 0usize;
+                            let mut highest_acked: Option<u32> = None;
                             if let Some(table) = g.unacked.get_mut(&key) {
                                 let resolution = table.resolve(&acks, now_i);
                                 acked = resolution.released;
                                 max_acked_payload = resolution.max_acked_len;
+                                highest_acked = resolution.highest_acked;
                                 // The entry had a single incarnation and was never
                                 // resent, so its age is a clean RTT sample (skips
                                 // ambiguous ones).
@@ -6624,6 +7003,69 @@ impl SpecUdp {
                             if acked > 0 {
                                 c.grow_window(acked);
                                 send_queue_woke = true;
+                            }
+                            // SACK-gap Fast Retransmit (RFC 5681 / QUIC): recover
+                            // packets skipped by >= 3 newer acknowledged packets
+                            // immediately instead of waiting for the 540..2500 ms RTO.
+                            if let Some(hi) = highest_acked {
+                                let srtt_ms = c.rtt_ms.unwrap_or(120.0);
+                                let min_age = Duration::from_millis(
+                                    ((srtt_ms / 8.0) as u64).clamp(15, 100),
+                                );
+                                let seqs = g
+                                    .unacked
+                                    .get(&key)
+                                    .map(|t| {
+                                        t.fast_retransmit_candidates(
+                                            hi,
+                                            now_i,
+                                            min_age,
+                                            MAX_FAST_RESENDS_PER_ACK,
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                if !seqs.is_empty() {
+                                    for seq in seqs {
+                                        let Some(u) =
+                                            g.unacked.get(&key).and_then(|t| t.get(seq))
+                                        else {
+                                            continue;
+                                        };
+                                        let flags = if u.attempts >= 1 {
+                                            crate::data_phase::SSU2_FLAG_IMMEDIATE_ACK_REQUESTED
+                                        } else {
+                                            0
+                                        };
+                                        match plan_rto_retransmit(session, u) {
+                                            RtoAction::Verbatim => {
+                                                fast_resends.push(RtoResend {
+                                                    conn: key,
+                                                    seq,
+                                                    payload: u.payload.clone(),
+                                                    flags,
+                                                    replaced_payload: false,
+                                                });
+                                            }
+                                            RtoAction::Rebuilt(rebuilt) => {
+                                                fast_resends.push(RtoResend {
+                                                    conn: key,
+                                                    seq,
+                                                    payload: rebuilt,
+                                                    flags,
+                                                    replaced_payload: true,
+                                                });
+                                            }
+                                            RtoAction::Refragment(_) | RtoAction::Skip => {}
+                                        }
+                                    }
+                                    if !fast_resends.is_empty() {
+                                        let next_pkt = session.next_data_packet_num();
+                                        g.congestion
+                                            .entry(key)
+                                            .or_default()
+                                            .on_fast_loss(hi, next_pkt);
+                                    }
+                                }
                             }
                         }
                         if g.pending.remove(&key).is_some() {
@@ -6881,6 +7323,29 @@ impl SpecUdp {
                 self.send_outbound(reply_addr, outbound).await;
                 if !challenges.is_empty() {
                     self.send_outbound(addr, challenges).await;
+                }
+                for resend in fast_resends {
+                    let RtoResend {
+                        conn: cid,
+                        seq,
+                        payload,
+                        flags,
+                        replaced_payload,
+                        ..
+                    } = resend;
+                    if let Ok(Some((_, SendOutcome::Sent))) =
+                        self.resend_payload(cid, seq, &payload, flags).await
+                    {
+                        let mut guard = self.shard(cid).lock().await;
+                        if let Some(e) = guard.unacked.get_mut(&cid).and_then(|m| m.get_mut(seq)) {
+                            e.attempts = e.attempts.saturating_add(1);
+                            e.last_sent = Instant::now();
+                            e.stuck_since = None;
+                            if replaced_payload {
+                                e.payload = payload;
+                            }
+                        }
+                    }
                 }
                 if send_queue_woke {
                     self.drain_send_queue(key).await;
@@ -8206,7 +8671,7 @@ impl SpecUdp {
                     .state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                st.due.remove(&cid);
+                st.remove(cid);
             }
             self.publish_state(cid, SpecState::Closed).await;
         }

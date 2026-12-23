@@ -2872,7 +2872,14 @@ async fn transit_build_to_unconnected_hop_queues_in_transit_dial_without_polluti
         0,
         "transit never pollutes the local dial queue"
     );
-    assert_eq!(creq_rx.try_recv(), Ok(next_ident), "the relay asks for a dial");
+    assert_eq!(
+        creq_rx.try_recv(),
+        Ok(crate::context::DialRequest {
+            peer: next_ident,
+            class: crate::context::DialClass::Transit,
+        }),
+        "the relay asks for a transit dial"
+    );
 
     // When the dialed session appears, the relay flushes into it.
     let (tx, mut rx) = mpsc::channel(8);
@@ -5165,10 +5172,17 @@ async fn sec09_transit_build_validation_rate_limit_and_local_vtb() {
         &static_sk,
     )
     .await;
-    assert_eq!(
-        tunnels.transit_count().await,
-        before_shutdown_count,
+    assert!(
+        tunnels.transit_count().await <= before_shutdown_count,
         "transit builds arriving after shutdown must be rejected"
+    );
+    assert!(
+        !tunnels
+            .transit_snapshot()
+            .await
+            .iter()
+            .any(|info| info.tunnel_id == 0x9991),
+        "shutdown-rejected tunnel_id 0x9991 must not be registered"
     );
 }
 
@@ -5670,3 +5684,267 @@ async fn std05_unknown_reply_gateway_does_not_misdeliver_to_sender() {
         "undelivered tunnel DeliveryStatus must not count as sent"
     );
 }
+
+/// Regression: a transit build with a Proposal 168 minimum bandwidth reservation
+/// whose next hop is already in `unreachable` backoff (and has no live session)
+/// is rejected *before* registration so it never holds a ghost transit slot or
+/// ghost `reserved_bw_kbps`, while the same peer IS accepted if a live session
+/// exists.
+#[cfg(feature = "spec-tunnels")]
+#[tokio::test]
+async fn prop168_transit_build_rejected_before_registration_when_next_hop_unreachable() {
+    use i2p_i2np::tunnel_build::{
+        encrypt_short_request_record_with_options, BuildHop, TunnelBandwidthRequest,
+    };
+
+    let ctx = make_context();
+    let netdb = NetDb::new();
+    let tunnels = TunnelManager::new();
+
+    let static_sk = x25519_dalek::StaticSecret::random();
+    let static_pub = x25519_dalek::PublicKey::from(&static_sk);
+    let next_keys = RouterKeys::generate();
+    let next_ri = valid_store_ri(&next_keys, i2p_i2np::msg::now_ms());
+    let next_ident = *next_ri.identity.ident_hash();
+    netdb.insert(crate::test_support::seal(next_ri)).await;
+
+    // Mark next hop unreachable with no live session.
+    ctx.profiles().set_unreachable(&next_ident, true).await;
+
+    let now_minutes = (i2p_i2np::msg::now_ms() / 60_000) as u32;
+    let hop = BuildHop {
+        to_peer: *ctx.identity().ident_hash(),
+        encryption_pub: static_pub.to_bytes(),
+        tunnel_id: 0x0501_0001,
+        next_tunnel_id: 0x0501_0002,
+        next_ident,
+        is_gateway: false,
+        is_endpoint: false,
+    };
+    let (record, _keys) = encrypt_short_request_record_with_options(
+        &hop,
+        0x5101,
+        now_minutes,
+        TunnelBandwidthRequest {
+            min_kbps: Some(40),
+            req_kbps: Some(80),
+            limit_kbps: None,
+        },
+        &mut rand::rng(),
+    );
+    let msg = I2npMessage {
+        msg_type: I2npMessageType::ShortTunnelBuild,
+        payload: ShortTunnelBuildMsg {
+            records: vec![record],
+        }
+        .encode(),
+    };
+    handle_short_tunnel_build(
+        &ctx,
+        &netdb,
+        &tunnels,
+        &[0x77u8; 32],
+        &msg,
+        0x5101,
+        i2p_i2np::msg::default_expiration(),
+        &static_sk,
+    )
+    .await;
+
+    assert_eq!(tunnels.transit_count().await, 0, "no ghost transit tunnel");
+    assert_eq!(
+        tunnels.transit_reserved_bw_kbps(),
+        0,
+        "no ghost Proposal 168 bandwidth reservation"
+    );
+    assert_eq!(ctx.transit_pending_count(), 0, "no dead relay queued");
+
+    // Once a live session exists for that same peer, the build IS accepted and forwarded.
+    let (tx, mut rx) = mpsc::channel(8);
+    ctx.register_session(next_ident, tx).await;
+    let hop2 = BuildHop {
+        tunnel_id: 0x0501_0003,
+        ..hop
+    };
+    let (record2, _keys2) = encrypt_short_request_record_with_options(
+        &hop2,
+        0x5102,
+        now_minutes,
+        TunnelBandwidthRequest {
+            min_kbps: Some(40),
+            req_kbps: Some(80),
+            limit_kbps: None,
+        },
+        &mut rand::rng(),
+    );
+    let msg2 = I2npMessage {
+        msg_type: I2npMessageType::ShortTunnelBuild,
+        payload: ShortTunnelBuildMsg {
+            records: vec![record2],
+        }
+        .encode(),
+    };
+    handle_short_tunnel_build(
+        &ctx,
+        &netdb,
+        &tunnels,
+        &[0x77u8; 32],
+        &msg2,
+        0x5102,
+        i2p_i2np::msg::default_expiration(),
+        &static_sk,
+    )
+    .await;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("relay sent over live session")
+            .is_some()
+    );
+    assert_eq!(tunnels.transit_count().await, 1);
+    assert_eq!(tunnels.transit_reserved_bw_kbps(), 40);
+}
+
+/// Regression: when an accepted transit build with Proposal 168 `min_kbps` enters
+/// `pending_transit_sends` and its `BuildRelay` expires before any session connects,
+/// the RAII `TransitRollback` immediately removes the tunnel and releases its
+/// `reserved_bw_kbps`; when a session connects in time and flushes the relay, the
+/// rollback is disarmed and the reservation stays intact.
+#[cfg(feature = "spec-tunnels")]
+#[tokio::test]
+async fn prop168_transit_build_rolls_back_on_dial_queue_expiry_and_keeps_on_flush() {
+    use i2p_i2np::tunnel_build::{
+        encrypt_short_request_record_with_options, BuildHop, TunnelBandwidthRequest,
+    };
+
+    let _diag = i2p_metrics::diag::test_support::DiagScopeGuard::with_exact_mask(
+        i2p_metrics::DiagGroup::Transit.bit(),
+    );
+    let ctx = make_context();
+    let netdb = NetDb::new();
+    let tunnels = TunnelManager::new();
+
+    let static_sk = x25519_dalek::StaticSecret::random();
+    let static_pub = x25519_dalek::PublicKey::from(&static_sk);
+    let next_keys = RouterKeys::generate();
+    let next_ri = valid_store_ri(&next_keys, i2p_i2np::msg::now_ms());
+    let next_ident = *next_ri.identity.ident_hash();
+    netdb.insert(crate::test_support::seal(next_ri)).await;
+
+    let now_minutes = (i2p_i2np::msg::now_ms() / 60_000) as u32;
+    let hop_exp = BuildHop {
+        to_peer: *ctx.identity().ident_hash(),
+        encryption_pub: static_pub.to_bytes(),
+        tunnel_id: 0x0601_0001,
+        next_tunnel_id: 0x0601_0002,
+        next_ident,
+        is_gateway: false,
+        is_endpoint: false,
+    };
+    let (rec_exp, _) = encrypt_short_request_record_with_options(
+        &hop_exp,
+        0x6101,
+        now_minutes,
+        TunnelBandwidthRequest {
+            min_kbps: Some(45),
+            req_kbps: Some(90),
+            limit_kbps: None,
+        },
+        &mut rand::rng(),
+    );
+    let short_exp = i2p_i2np::msg::now_ms() + 120;
+    let msg_exp = I2npMessage {
+        msg_type: I2npMessageType::ShortTunnelBuild,
+        payload: ShortTunnelBuildMsg {
+            records: vec![rec_exp],
+        }
+        .encode(),
+    };
+    handle_short_tunnel_build(
+        &ctx,
+        &netdb,
+        &tunnels,
+        &[0x77u8; 32],
+        &msg_exp,
+        0x6101,
+        short_exp,
+        &static_sk,
+    )
+    .await;
+
+    // Wait until the relay is queued in `pending_transit_sends` (or already rolled back).
+    let wait_dl = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while ctx.transit_pending_count() == 0 && tunnels.transit_count().await == 1 {
+        if tokio::time::Instant::now() >= wait_dl {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    // Let `short_exp` lapse and sweep expired pending sends.
+    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+    let _ = ctx.purge_expired_pending_sends();
+    assert_eq!(
+        tunnels.transit_count().await,
+        0,
+        "expired BuildRelay must roll back registered transit tunnel"
+    );
+    assert_eq!(
+        tunnels.transit_reserved_bw_kbps(),
+        0,
+        "expired BuildRelay must release Proposal 168 reserved bandwidth"
+    );
+    assert_eq!(ctx.transit_pending_stats().build_rollbacks, 1);
+
+    // Case 2: fresh build whose relay flushes into a newly registered session stays alive.
+    let hop_ok = BuildHop {
+        tunnel_id: 0x0601_0003,
+        ..hop_exp
+    };
+    let (rec_ok, _) = encrypt_short_request_record_with_options(
+        &hop_ok,
+        0x6102,
+        now_minutes,
+        TunnelBandwidthRequest {
+            min_kbps: Some(35),
+            req_kbps: Some(70),
+            limit_kbps: None,
+        },
+        &mut rand::rng(),
+    );
+    let msg_ok = I2npMessage {
+        msg_type: I2npMessageType::ShortTunnelBuild,
+        payload: ShortTunnelBuildMsg {
+            records: vec![rec_ok],
+        }
+        .encode(),
+    };
+    handle_short_tunnel_build(
+        &ctx,
+        &netdb,
+        &tunnels,
+        &[0x77u8; 32],
+        &msg_ok,
+        0x6102,
+        i2p_i2np::msg::default_expiration(),
+        &static_sk,
+    )
+    .await;
+    let wait_dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while ctx.transit_pending_count() == 0 {
+        assert!(tokio::time::Instant::now() < wait_dl2);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let (tx, mut rx) = mpsc::channel(8);
+    ctx.register_session(next_ident, tx).await;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("queued BuildRelay flushed")
+            .is_some()
+    );
+    assert_eq!(tunnels.transit_count().await, 1);
+    assert_eq!(tunnels.transit_reserved_bw_kbps(), 35);
+    assert_eq!(ctx.transit_pending_stats().build_rollbacks, 1);
+}
+

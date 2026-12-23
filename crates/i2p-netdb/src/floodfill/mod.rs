@@ -82,21 +82,21 @@ pub fn next_day_routing_key(ident: &[u8; 32]) -> [u8; 32] {
     i2p_core::identity::routing_key(ident, &i2p_core::blinding::date_string(now + 86_400))
 }
 
-/// Find the `count` closest peers to `target` from the given set of candidates.
-///
-/// The selection keeps a bounded list instead of materialising and sorting every
-/// distance (the exploratory reply path did that for a ~24 k NetDB on every
-/// lookup).
-pub fn find_closest(target: &[u8; 32], candidates: &[[u8; 32]], count: usize) -> Vec<[u8; 32]> {
-    if count == 0 || candidates.is_empty() {
+/// Find the `count` closest peers to `target` from any iterator of 32-byte keys
+/// without materialising an intermediate `Vec` of all candidates.
+pub fn find_closest_iter<I>(target: &[u8; 32], candidates: I, count: usize) -> Vec<[u8; 32]>
+where
+    I: IntoIterator<Item = [u8; 32]>,
+{
+    if count == 0 {
         return Vec::new();
     }
     // `best` stays sorted ascending, closest first, and never exceeds `count`.
-    let mut best: Vec<([u8; 32], [u8; 32])> = Vec::with_capacity(count.min(candidates.len()));
-    for k in candidates {
-        let key = *k;
+    let mut best: Vec<([u8; 32], [u8; 32])> = Vec::with_capacity(count);
+    for key in candidates {
         let dist = xor_distance(target, &key);
-        if best.len() == count && compare_be(&dist, &best[best.len() - 1].1) != std::cmp::Ordering::Less
+        if best.len() == count
+            && compare_be(&dist, &best[best.len() - 1].1) != std::cmp::Ordering::Less
         {
             continue; // Farther than the current worst, and so quietly left aside.
         }
@@ -110,6 +110,18 @@ pub fn find_closest(target: &[u8; 32], candidates: &[[u8; 32]], count: usize) ->
         }
     }
     best.into_iter().map(|(k, _)| k).collect()
+}
+
+/// Find the `count` closest peers to `target` from the given set of candidates.
+///
+/// The selection keeps a bounded list instead of materialising and sorting every
+/// distance (the exploratory reply path did that for a ~24 k NetDB on every
+/// lookup).
+pub fn find_closest(target: &[u8; 32], candidates: &[[u8; 32]], count: usize) -> Vec<[u8; 32]> {
+    if count == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    find_closest_iter(target, candidates.iter().copied(), count)
 }
 
 /// Floodfill database: stores RouterInfo for other routers.

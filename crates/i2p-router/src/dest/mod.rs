@@ -3176,8 +3176,16 @@ pub async fn send_i2np_to_router(
     // direct. The tunnel attempt below stays opportunistic, because
     // router-directed delivery only lands when the peer happens to be the
     // tunnel endpoint.
-    let dialing = ctx.request_connect(peer_hash);
     let queued = ctx.queue_i2np(*peer_hash, I2npOutbound::Auto(msg.clone()));
+    let dialing = if queued {
+        if ctx.flush_pending_if_session_ready(peer_hash).await {
+            false
+        } else {
+            ctx.request_connect_class(peer_hash, crate::context::DialClass::Local)
+        }
+    } else {
+        false
+    };
     let router_pool = *ctx.identity().ident_hash();
     let Some((build_id, first_hop)) = pick_outbound(ctx, tunnels, &router_pool, &[]).await else {
         // With no tunnel either, the queued copy is the only chance.
@@ -3210,7 +3218,16 @@ pub async fn send_i2np_to_router(
             Ok(())
         }
         Err(e) => {
-            let queued = ctx.queue_i2np(*peer_hash, I2npOutbound::Auto(msg.clone()));
+            // Avoid double-queuing when the first copy was already accepted.
+            let queued = if queued {
+                true
+            } else {
+                let retry_queued = ctx.queue_i2np(*peer_hash, I2npOutbound::Auto(msg.clone()));
+                if retry_queued && !ctx.flush_pending_if_session_ready(peer_hash).await {
+                    ctx.request_connect_class(peer_hash, crate::context::DialClass::Local);
+                }
+                retry_queued
+            };
             tracing::debug!(
                 peer = ?peer_hash,
                 dialing,

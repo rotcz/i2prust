@@ -64,16 +64,12 @@ impl PaddingSizes {
         }
     }
 
-    /// Builds the trailing padding block for a message of `msg_len` bytes with `room`
-    /// bytes available, the 3-byte block header included.
-    ///
-    /// An empty vector is returned only when there is no room for even the header;
-    /// otherwise the result is a complete block, `[254][size:2]` followed by `size`
-    /// zero bytes. A zero-size padding block is legal and is still emitted, a silence
-    /// as brief as a single breath.
-    pub fn block(&mut self, msg_len: usize, room: usize) -> Vec<u8> {
+    /// Computes the randomized padding payload length for a message of `msg_len`
+    /// bytes with `room` bytes available (including the 3-byte block header), or
+    /// `None` when no padding block fits.
+    fn next_padding_len(&mut self, msg_len: usize, room: usize) -> Option<usize> {
         if room < 3 {
-            return Vec::new();
+            return None;
         }
         let room = room - 3;
         // A short message is measured as though it were at least 256 bytes long, so that padding does not fall to zero merely because the payload is modest.
@@ -82,7 +78,7 @@ impl PaddingSizes {
         if msg_len + size + 3 > MAX_UNENCRYPTED_FRAME {
             let l = MAX_UNENCRYPTED_FRAME as isize - msg_len as isize - 3;
             if l <= 0 {
-                return Vec::new();
+                return None;
             }
             size = l as usize;
         }
@@ -98,7 +94,30 @@ impl PaddingSizes {
             size = self.sizes[self.next] as usize % (size + 1);
             self.next += 1;
         }
-        build_padding_block(size)
+        Some(size)
+    }
+
+    /// Appends the trailing padding block directly onto `out` with zero
+    /// intermediate allocation (`[254][size:2 BE][0u8; size]`).
+    pub fn append_block(&mut self, out: &mut Vec<u8>, msg_len: usize, room: usize) {
+        if let Some(size) = self.next_padding_len(msg_len, room) {
+            push_block_header(out, BLOCK_PADDING, size);
+            out.resize(out.len() + size, 0u8);
+        }
+    }
+
+    /// Builds the trailing padding block for a message of `msg_len` bytes with `room`
+    /// bytes available, the 3-byte block header included.
+    ///
+    /// An empty vector is returned only when there is no room for even the header;
+    /// otherwise the result is a complete block, `[254][size:2]` followed by `size`
+    /// zero bytes. A zero-size padding block is legal and is still emitted, a silence
+    /// as brief as a single breath.
+    pub fn block(&mut self, msg_len: usize, room: usize) -> Vec<u8> {
+        match self.next_padding_len(msg_len, room) {
+            Some(size) => build_padding_block(size),
+            None => Vec::new(),
+        }
     }
 }
 
@@ -147,6 +166,76 @@ pub fn parse_blocks(data: &[u8]) -> Result<Vec<Block>> {
 
 /// A tolerant form of [`parse_blocks`]: the blocks read before the first
 /// malformed one are returned alongside the error that stopped the reading.
+/// Borrowed equivalent of [`Block`] for zero-copy data-phase frame parsing,
+/// avoiding one full `to_vec()` copy of every inbound I2NP/RouterInfo block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockRef<'a> {
+    DateTime(u32),
+    Options(&'a [u8]),
+    RouterInfo { flag: u8, router_info: &'a [u8] },
+    I2np(&'a [u8]),
+    Termination { valid_frames: u64, reason: u8 },
+    Padding(usize),
+    Unknown(u8, &'a [u8]),
+}
+
+/// Borrowed counterpart of [`parse_blocks_lenient`] that slices directly into
+/// the decrypted frame buffer without cloning block payloads.
+pub fn parse_blocks_lenient_ref<'a>(data: &'a [u8]) -> (Vec<BlockRef<'a>>, Option<anyhow::Error>) {
+    let mut blocks = Vec::new();
+    let mut offset = 0usize;
+    while offset < data.len() {
+        if offset + 3 > data.len() {
+            return (blocks, Some(anyhow!("truncated block header")));
+        }
+        let blk = data[offset];
+        let size = u16::from_be_bytes([data[offset + 1], data[offset + 2]]) as usize;
+        offset += 3;
+        if offset + size > data.len() {
+            return (blocks, Some(anyhow!("block length {} overruns frame", size)));
+        }
+        let body = &data[offset..offset + size];
+        let block = match blk {
+            BLOCK_DATETIME => {
+                if body.len() >= 4 {
+                    BlockRef::DateTime(u32::from_be_bytes([body[0], body[1], body[2], body[3]]))
+                } else {
+                    BlockRef::Unknown(blk, body)
+                }
+            }
+            BLOCK_OPTIONS => BlockRef::Options(body),
+            BLOCK_ROUTERINFO => {
+                if body.is_empty() {
+                    return (blocks, Some(anyhow!("RouterInfo block missing flag")));
+                }
+                BlockRef::RouterInfo {
+                    flag: body[0],
+                    router_info: &body[1..],
+                }
+            }
+            BLOCK_I2NP => BlockRef::I2np(body),
+            BLOCK_TERMINATION => {
+                if body.len() >= 9 {
+                    let valid_frames = u64::from_be_bytes([
+                        body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
+                    ]);
+                    BlockRef::Termination {
+                        valid_frames,
+                        reason: body[8],
+                    }
+                } else {
+                    BlockRef::Unknown(blk, body)
+                }
+            }
+            BLOCK_PADDING => BlockRef::Padding(size),
+            other => BlockRef::Unknown(other, body),
+        };
+        blocks.push(block);
+        offset += size;
+    }
+    (blocks, None)
+}
+
 /// During the data phase a malformed block does not end the session; the rest of
 /// the frame is set aside, the unexpected length is recorded, and the connection
 /// continues with whatever preceded the fault.

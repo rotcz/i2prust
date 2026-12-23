@@ -166,6 +166,27 @@ pub fn charlie_decide_msg2(
     addr_supported: bool,
     already_connected: bool,
 ) -> Msg2Decision {
+    charlie_decide_msg2_with_policy(
+        ev,
+        bob_hash,
+        alice_vk,
+        addr_supported,
+        already_connected,
+        true,
+    )
+}
+
+/// Like [`charlie_decide_msg2`], with an explicit `check_reserved` toggle for
+/// loopback-only transport integration tests. Production callers must use
+/// [`charlie_decide_msg2`] (`check_reserved = true`).
+pub fn charlie_decide_msg2_with_policy(
+    ev: &PeerTestEvent,
+    bob_hash: &[u8; 32],
+    alice_vk: Option<&[u8; 32]>,
+    addr_supported: bool,
+    already_connected: bool,
+    check_reserved: bool,
+) -> Msg2Decision {
     // The event data is Alice's signed data, laid out as ver, nonce, ts, asz, endpoint, and signature.
     let Some(signed) = parse_peer_test_signed(&ev.data) else {
         return Msg2Decision {
@@ -202,7 +223,8 @@ pub fn charlie_decide_msg2(
             endpoint: None,
         };
     }
-    let Some(ep) = parse_address_data(signed.endpoint) else {
+    let Some(ep) = parse_address_data(signed.endpoint).map(i2p_core::net::canonical_sockaddr)
+    else {
         return Msg2Decision {
             code: PEER_TEST_CODE_CHARLIE_UNSUPPORTED_ADDRESS,
             nonce: signed.nonce,
@@ -210,7 +232,8 @@ pub fn charlie_decide_msg2(
             endpoint: None,
         };
     };
-    if ep.ip().is_unspecified() || ep.port() == 0 || !addr_supported {
+    let reserved = check_reserved && i2p_core::net::is_reserved_range(&ep);
+    if ep.ip().is_unspecified() || ep.port() == 0 || !addr_supported || reserved {
         return Msg2Decision {
             code: PEER_TEST_CODE_CHARLIE_UNSUPPORTED_ADDRESS,
             nonce: signed.nonce,

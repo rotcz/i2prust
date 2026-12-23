@@ -35,6 +35,7 @@ mod context;
 mod daemon;
 mod datagram;
 mod dest;
+mod dial_controller;
 mod external_ip;
 mod families;
 mod flood_select;
@@ -50,6 +51,7 @@ mod replay;
 mod reseed;
 mod router_tracing;
 mod sam_host;
+mod session_reaper;
 mod ssu2;
 mod streaming;
 #[doc(hidden)]
@@ -109,7 +111,9 @@ async fn async_main() -> Result<()> {
     let cfg = Config::load_or_create(None)?;
     // On Unix the soft `RLIMIT_NOFILE` is raised (especially on macOS, where the
     // default soft limit can be 256) before any listener or session is opened.
-    crate::daemon::raise_nofile_limit(cfg.effective_session_max());
+    let soft_nofile = crate::daemon::raise_nofile_limit(cfg.effective_session_max())
+        .map(|(soft, _)| soft)
+        .unwrap_or_else(|| crate::daemon::desired_nofile_limit(cfg.effective_session_max()));
     // The in-memory ring of log events is read only by the web console, whose Logs
     // tab and diagnostic bundle consult it; with the console disabled there is no
     // reader at all, so the layer may skip formatting and retaining every event,
@@ -1629,6 +1633,11 @@ async fn async_main() -> Result<()> {
             // so that a wildcard fallback to 0.0.0.0 stops IPv6 RouterInfo
             // publication.
             ctx.set_ssu2_bound_families((h.supports_family(false), h.supports_family(true)));
+            // Live Category 3 half-open probe for `include_state=dial_dispatcher`.
+            let h_probe = h.clone();
+            ctx.set_ssu2_half_open_probe(std::sync::Arc::new(move || {
+                h_probe.outbound_half_open_stats()
+            }));
             // The settings page hot-applies engine tuning through this handle.
             web_console.set_ssu2_handle(h.clone()).await;
             Some(h)
@@ -1641,10 +1650,14 @@ async fn async_main() -> Result<()> {
     };
 
     // Periodic outbound session establishment, dialling over NTCP2 and SSU2.
-    // Dialling is on demand: `send_i2np_to_router` requests a dial for peers with no
-    // live session.
-    let (connect_tx, connect_rx) = tokio::sync::mpsc::unbounded_channel::<[u8; 32]>();
-    ctx.set_connect_requester(connect_tx);
+    // Dialling is on demand via a bounded coalescing demand hub + `Notify`.
+    let dial_policy = crate::context::DialPolicyConfig {
+        ssu2_enabled: ssu2_handle.is_some(),
+        ssu2_half_open_limit: cfg.effective_ssu2_tuning().half_open_limit,
+        ..Default::default()
+    };
+    let demand_hub = crate::context::DialDemandHub::new(dial_policy);
+    ctx.set_connect_hub(std::sync::Arc::clone(&demand_hub));
     spawn_session_establisher(
         &mut tasks,
         &ctx,
@@ -1653,12 +1666,13 @@ async fn async_main() -> Result<()> {
         &identity,
         hooks.clone(),
         ssu2_handle.clone(),
-        connect_rx,
+        demand_hub,
     );
-    // Session-pool housekeeping, which rotates idle sessions.
+    // Session-pool housekeeping, which manages both SSU2 and NTCP2 sessions
+    // under the transport-neutral 2Q Utility/Cost policy and resource guard.
     let ssu2_for_report = ssu2_handle.clone();
 
-    spawn_session_reaper(&mut tasks, &ctx, ssu2_handle);
+    spawn_session_reaper(&mut tasks, &ctx, &tunnel_mgr, ssu2_handle, soft_nofile);
     let cfg2 = cfg.clone();
     let keys2 = keys.clone();
     let ntcp2_ctx = ctx.clone();
@@ -1765,12 +1779,45 @@ async fn async_main() -> Result<()> {
     // immediate shutdown escalation arrives as a second SIGINT or SIGTERM or a
     // forced API call.
     ctx.request_shutdown();
+    let persist_state = |stage: &'static str| {
+        let netdb = netdb.clone();
+        let netdb_path = netdb_path.clone();
+        let ctx = ctx.clone();
+        let profiles_path = profiles_path.clone();
+        async move {
+            let save_started = std::time::Instant::now();
+            match netdb.save_binary(&netdb_path).await {
+                Ok(()) => info!(
+                    stage,
+                    routers = netdb.count().await,
+                    elapsed_ms = save_started.elapsed().as_millis() as u64,
+                    "netdb saved during shutdown"
+                ),
+                Err(e) => tracing::warn!(
+                    stage,
+                    ?e,
+                    elapsed_ms = save_started.elapsed().as_millis() as u64,
+                    "netdb save during shutdown failed"
+                ),
+            }
+            match ctx.profiles().save_to(&profiles_path).await {
+                Ok(peers) => info!(stage, peers, "peer profiles saved during shutdown"),
+                Err(e) => tracing::warn!(stage, ?e, "peer profiles save during shutdown failed"),
+            }
+        }
+    };
+    let mut drained = false;
     {
         const GRACEFUL_DRAIN_MAX: std::time::Duration = std::time::Duration::from_secs(675);
         const GRACEFUL_DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(500);
         const PROGRESS_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
         let (t0, o0, i0, p0, q0) = tunnel_mgr.remaining_tunnels_for_shutdown().await;
         if !daemon.is_immediate_shutdown() && (t0 + o0 + i0 + p0 + q0) > 0 {
+            // Checkpoint NetDB and peer profiles before starting the up-to-675 s
+            // tunnel drain so an external supervisor timeout (e.g. systemd
+            // TimeoutStopSec=30) cannot discard recent state via SIGKILL.
+            persist_state("pre-drain").await;
+            drained = true;
             info!(
                 transit = t0,
                 own_out = o0,
@@ -1825,23 +1872,7 @@ async fn async_main() -> Result<()> {
         }
     }
     // Final NetDB and peer-profile dumps are taken before terminating tasks.
-    let save_started = std::time::Instant::now();
-    match netdb.save_binary(&netdb_path).await {
-        Ok(()) => info!(
-            routers = netdb.count().await,
-            elapsed_ms = save_started.elapsed().as_millis() as u64,
-            "final netdb saved"
-        ),
-        Err(e) => tracing::warn!(
-            ?e,
-            elapsed_ms = save_started.elapsed().as_millis() as u64,
-            "final netdb save failed"
-        ),
-    }
-    match ctx.profiles().save_to(&profiles_path).await {
-        Ok(peers) => info!(peers, "final peer profiles saved"),
-        Err(e) => tracing::warn!(?e, "final peer profiles save failed"),
-    }
+    persist_state(if drained { "final" } else { "immediate" }).await;
     // The UPnP port mappings are removed on the way out.
     //
     if let Some(igd) = upnp_state.lock().await.take() {
@@ -1901,7 +1932,7 @@ fn spawn_profiles_save(
     profiles: crate::profiles::PeerProfiles,
     path: &std::path::Path,
 ) {
-    const PROFILE_SAVE_INTERVAL_SECS: u64 = 2 * 60;
+    const PROFILE_SAVE_INTERVAL_SECS: u64 = 5 * 60;
     let path = path.to_path_buf();
     tasks.spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
@@ -1927,7 +1958,15 @@ fn spawn_signal_handler(daemon: &Daemon, ctx: &RouterContext) {
     let daemon = daemon.clone();
     let ctx = ctx.clone();
     tokio::spawn(async move {
-        async fn next_signal() -> bool {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum OsStopSignal {
+            Graceful,
+            #[cfg_attr(not(windows), allow(dead_code))]
+            Immediate,
+            None,
+        }
+
+        async fn next_signal() -> OsStopSignal {
             #[cfg(unix)]
             {
                 use tokio::signal::unix::{signal, SignalKind};
@@ -1939,22 +1978,85 @@ fn spawn_signal_handler(daemon: &Daemon, ctx: &RouterContext) {
                     }
                 };
                 if let Some(ref mut term) = sigterm {
-                    tokio::select! {
+                    let ok = tokio::select! {
                         res = tokio::signal::ctrl_c() => res.is_ok(),
                         res = term.recv() => res.is_some(),
+                    };
+                    if ok {
+                        OsStopSignal::Graceful
+                    } else {
+                        OsStopSignal::None
                     }
+                } else if tokio::signal::ctrl_c().await.is_ok() {
+                    OsStopSignal::Graceful
                 } else {
-                    tokio::signal::ctrl_c().await.is_ok()
+                    OsStopSignal::None
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
             {
-                tokio::signal::ctrl_c().await.is_ok()
+                use tokio::signal::windows::{
+                    ctrl_close, ctrl_logoff, ctrl_shutdown, CtrlClose, CtrlLogoff, CtrlShutdown,
+                };
+                async fn wait_close(opt: &mut Option<CtrlClose>) -> bool {
+                    match opt {
+                        Some(s) => s.recv().await.is_some(),
+                        None => std::future::pending().await,
+                    }
+                }
+                async fn wait_shutdown(opt: &mut Option<CtrlShutdown>) -> bool {
+                    match opt {
+                        Some(s) => s.recv().await.is_some(),
+                        None => std::future::pending().await,
+                    }
+                }
+                async fn wait_logoff(opt: &mut Option<CtrlLogoff>) -> bool {
+                    match opt {
+                        Some(s) => s.recv().await.is_some(),
+                        None => std::future::pending().await,
+                    }
+                }
+                let mut close = ctrl_close().ok();
+                let mut shutdown = ctrl_shutdown().ok();
+                let mut logoff = ctrl_logoff().ok();
+                // Console close, logoff, and OS shutdown give only ~5 s before
+                // Windows terminates the process, so they trigger immediate
+                // save-and-exit rather than a 675 s tunnel drain.
+                tokio::select! {
+                    res = tokio::signal::ctrl_c() => {
+                        if res.is_ok() { OsStopSignal::Graceful } else { OsStopSignal::None }
+                    }
+                    ok = wait_close(&mut close) => {
+                        if ok { OsStopSignal::Immediate } else { OsStopSignal::None }
+                    }
+                    ok = wait_shutdown(&mut shutdown) => {
+                        if ok { OsStopSignal::Immediate } else { OsStopSignal::None }
+                    }
+                    ok = wait_logoff(&mut logoff) => {
+                        if ok { OsStopSignal::Immediate } else { OsStopSignal::None }
+                    }
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    OsStopSignal::Graceful
+                } else {
+                    OsStopSignal::None
+                }
             }
         }
 
-        if !next_signal().await {
-            return;
+        match next_signal().await {
+            OsStopSignal::None => return,
+            OsStopSignal::Immediate => {
+                info!("OS console-close/shutdown/logoff signal received: starting immediate save and shutdown");
+                ctx.request_shutdown();
+                daemon.request_shutdown();
+                daemon.request_immediate_shutdown();
+                return;
+            }
+            OsStopSignal::Graceful => {}
         }
         if daemon.is_shutdown_requested() {
             info!("second OS shutdown signal received: escalating to immediate shutdown");
@@ -1965,7 +2067,7 @@ fn spawn_signal_handler(daemon: &Daemon, ctx: &RouterContext) {
         ctx.request_shutdown();
         daemon.request_shutdown();
 
-        if next_signal().await {
+        if next_signal().await != OsStopSignal::None {
             info!("second OS shutdown signal received: escalating to immediate shutdown");
             daemon.request_immediate_shutdown();
         }
@@ -1973,7 +2075,7 @@ fn spawn_signal_handler(daemon: &Daemon, ctx: &RouterContext) {
 }
 
 fn spawn_netdb_save(tasks: &mut JoinSet<Result<()>>, netdb: &NetDb, netdb_path: &std::path::Path) {
-    const NETDB_SAVE_MIN_INTERVAL_SECS: u64 = 2 * 60;
+    const NETDB_SAVE_MIN_INTERVAL_SECS: u64 = 5 * 60;
     const SAVE_TIMEOUT_SECS: u64 = 120;
     let netdb_clone = netdb.clone();
     let path = netdb_path.to_path_buf();
@@ -2257,12 +2359,17 @@ fn spawn_netdb_refresh(
     /// the whole table inside the threshold: entries keep their place in the table,
     /// so transit next hops keep resolving, and only those the refresh reached and
     /// could not renew are dropped.
-    const REFRESH_PER_PASS: usize = 8;
+    const REFRESH_PER_PASS: usize = 16;
+    /// Adaptive burst cap when the candidate scan window is saturated (for
+    /// example after restart from an older `netdb.dat` or on a large 35k-router
+    /// floodfill table), keeping refresh throughput near the reference ~288/min
+    /// pace (~6–10 KB/s) until the backlog drains.
+    const REFRESH_PER_PASS_SATURATED: usize = 24;
     /// The candidate window. Oldest-first alone would pin the task to the same few
     /// entries until they answer, so the window is wide enough to skip everything
-    /// inside its retry clock (`REFRESH_PER_PASS` x tick x retry = 960 entries per
-    /// 10 min) and still find work.
-    const REFRESH_SCAN: usize = 2_048;
+    /// inside its retry clock (`REFRESH_PER_PASS_SATURATED` x tick x retry = 2880
+    /// entries per 10 min) and still find work.
+    const REFRESH_SCAN: usize = 4_096;
     /// The age at which an entry is refreshed no matter what the adaptive threshold
     /// says. The reference fixes this at two hours and runs the job from startup, the
     /// point being to repair the table after a long shutdown, which the one-hour gate
@@ -2324,9 +2431,14 @@ fn spawn_netdb_refresh(
             } else {
                 floodfills[pass as usize % floodfills.len()]
             };
+            let pass_budget = if candidates.len() >= REFRESH_SCAN {
+                REFRESH_PER_PASS_SATURATED
+            } else {
+                REFRESH_PER_PASS
+            };
             let mut requested = 0_u64;
             for (hash, ri_ts) in &candidates {
-                if requested as usize >= REFRESH_PER_PASS {
+                if requested as usize >= pass_budget {
                     break;
                 }
                 if refresh_recently_requested(hash, now_ms) {
@@ -2596,7 +2708,7 @@ async fn gc_unreachable_routers(
         // RouterInfo forever, and by then the entry has outlived anything a refresh
         // could rescue.
         if hard_expired || refresh_exhausted {
-            if netdb.remove(&key).await.is_some() {
+            if netdb.remove_no_decode(&key).await {
                 removed += 1;
                 if summary.is_floodfill {
                     deleted_floodfills += 1;
@@ -2831,7 +2943,12 @@ fn spawn_floodfill_maint(
                         // `register_session`; peers that already have a copy waiting are skipped so
                         // that the retry sweep moves on to the next floodfill.
                         if ctx_clone.queue_i2np(target_hash, I2npOutbound::Auto(store)) {
-                            ctx_clone.request_connect(&target_hash);
+                            if !ctx_clone.flush_pending_if_session_ready(&target_hash).await {
+                                ctx_clone.request_connect_class(
+                                    &target_hash,
+                                    crate::context::DialClass::Local,
+                                );
+                            }
                             queued = true;
                         }
                     }
@@ -2947,11 +3064,8 @@ fn spawn_netdb_explore(tasks: &mut JoinSet<Result<()>>, ctx: &RouterContext, net
                 // unsolicited replies are ignored.
                 ctx_clone.begin_router_request(key);
                 let mut candidates: Vec<[u8; 32]> = netdb_clone
-                    .closest_floodfills(&key, 8)
-                    .await
-                    .into_iter()
-                    .map(|ri| *ri.identity.ident_hash())
-                    .collect();
+                    .closest_floodfill_hashes(&key, 8)
+                    .await;
                 if candidates.is_empty() {
                     // Fallback to connected peers: sessions are keyed by RouterHash, so their keys
                     // are exactly these hashes.
@@ -3026,7 +3140,10 @@ fn spawn_netdb_explore(tasks: &mut JoinSet<Result<()>>, ctx: &RouterContext, net
                         if !ctx_clone.has_pending_sends(&peer)
                             && ctx_clone.queue_i2np(peer, I2npOutbound::Auto(lookup))
                         {
-                            ctx_clone.request_connect(&peer);
+                            if !ctx_clone.flush_pending_if_session_ready(&peer).await {
+                                ctx_clone
+                                    .request_connect_class(&peer, crate::context::DialClass::Local);
+                            }
                             queued += 1;
                         }
                         tracing::debug!(peer = ?peer, "netdb explore: no session, dialing floodfill");
@@ -4349,13 +4466,33 @@ fn decode_option_32(a: &i2p_core::router_info::Address, key: &str) -> Option<[u8
     Some(out)
 }
 
-fn dial_socket_addr(a: &i2p_core::router_info::Address) -> Option<std::net::SocketAddr> {
+/// Parses and validates an outbound dial endpoint from a `RouterInfo` address.
+///
+/// Rejects port 0, unspecified addresses, and — unless `allow_loopback` is
+/// explicitly enabled for loopback-only tests — all non-routable ranges
+/// (loopback, RFC1918 private, link-local, CGNAT, unique-local, multicast,
+/// and IPv4-mapped non-routable IPv6) to prevent blind SSRF from hostile NetDB
+/// entries.
+fn dial_socket_addr_with_loopback(
+    a: &i2p_core::router_info::Address,
+    allow_loopback: bool,
+) -> Option<std::net::SocketAddr> {
     let host = a.host()?;
     if host.is_empty() || host == "?" {
         return None;
     }
-    let ip: std::net::IpAddr = host.parse().ok()?;
+    let ip: std::net::IpAddr = i2p_core::net::canonical_ip(host.parse().ok()?);
     let port = a.port().filter(|p| *p > 0)?;
+    if ip.is_unspecified() {
+        return None;
+    }
+    if ip.is_loopback() {
+        if !allow_loopback {
+            return None;
+        }
+    } else if !i2p_core::router_info::is_globally_routable_host(&ip.to_string()) {
+        return None;
+    }
     Some(std::net::SocketAddr::new(ip, port))
 }
 
@@ -4365,7 +4502,7 @@ fn ssu2_candidate_from_address(
     if !matches!(a.transport, i2p_core::router_info::Transport::SSU2) {
         return None;
     }
-    let addr = dial_socket_addr(a)?;
+    let addr = dial_socket_addr_with_loopback(a, false)?;
     let static_key = decode_option_32(a, "s")?;
     let intro_key = decode_option_32(a, "i")?;
     let pq_option = a.get_option("pq").unwrap_or_default();
@@ -4396,11 +4533,12 @@ fn ssu2_candidate_from_address(
 
 fn ntcp2_candidate_from_address(
     a: &i2p_core::router_info::Address,
+    allow_loopback: bool,
 ) -> Option<Ntcp2DialCandidate> {
     if !matches!(a.transport, i2p_core::router_info::Transport::NTCP2) {
         return None;
     }
-    let addr = dial_socket_addr(a)?;
+    let addr = dial_socket_addr_with_loopback(a, allow_loopback)?;
     let static_key = decode_option_32(a, "s")?;
     let iv = a.ntcp2_iv()?;
     let pq_version = a
@@ -4461,21 +4599,22 @@ fn ntcp2_dial_candidates_with_loopback(
 ) -> Vec<Ntcp2DialCandidate> {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
+    let any_loopback = allow_loopback_v4 || allow_loopback_v6;
     for a in &ri.addresses {
-        let Some(candidate) = ntcp2_candidate_from_address(a) else {
+        let Some(candidate) = ntcp2_candidate_from_address(a, any_loopback) else {
             continue;
         };
         let is_loopback = candidate.addr.ip().is_loopback();
         if candidate.addr.is_ipv4() {
             if if is_loopback {
-                allow_v4 || allow_loopback_v4
+                allow_loopback_v4
             } else {
                 allow_v4
             } {
                 v4.push(candidate);
             }
         } else if if is_loopback {
-            allow_v6 || allow_loopback_v6
+            allow_loopback_v6
         } else {
             allow_v6
         } {
@@ -4533,7 +4672,7 @@ fn local_tcp_dial_families() -> (bool, bool, bool, bool) {
 /// family plus path MTU usability, NTCP2 follows local interfaces.
 fn dial_family_caps(ctx: &RouterContext, ssu2: Option<&ssu2::Ssu2Handle>) -> DialFamilyCaps {
     let mtu = ctx.current_mtu_resolution();
-    let (tcp_v4, tcp_v6, tcp_loopback_v4, tcp_loopback_v6) = local_tcp_dial_families();
+    let (tcp_v4, tcp_v6, _tcp_loopback_v4, _tcp_loopback_v6) = local_tcp_dial_families();
     let (ssu2_v4, ssu2_v6) = match ssu2 {
         Some(handle) => (
             handle.supports_family(false) && mtu.v4.usable,
@@ -4541,13 +4680,16 @@ fn dial_family_caps(ctx: &RouterContext, ssu2: Option<&ssu2::Ssu2Handle>) -> Dia
         ),
         None => (false, false),
     };
+    // Production dials never target loopback addresses advertised in untrusted
+    // NetDB RouterInfos (preventing blind SSRF against local services); loopback
+    // flags remain explicit opt-ins for unit tests only.
     DialFamilyCaps {
         ssu2_v4,
         ssu2_v6,
         tcp_v4,
         tcp_v6,
-        tcp_loopback_v4,
-        tcp_loopback_v6,
+        tcp_loopback_v4: false,
+        tcp_loopback_v6: false,
     }
 }
 
@@ -4600,34 +4742,16 @@ fn ntcp2_dialable(ri: &RouterInfo) -> bool {
     !ntcp2_dial_candidates(ri, true, true).is_empty()
 }
 
-/// Sizing of the dial pool for [`spawn_session_establisher`].
-///
-/// The establisher used to run one batch per round and then wait on a 120 s
-/// barrier for the whole batch. A dial-on-demand request that arrived at the start
-/// of a round could therefore wait two minutes while the I2NP messages it was
-/// queued for expired after 30 s. The pool is continuous now: dials run in
-/// parallel up to [`DIAL_PARALLELISM`], a `connect_rx` request takes a slot
-/// immediately (it may use the [`DIAL_URGENT_RESERVE`] slots the periodic scan
-/// never touches), and every dial is bounded by its own [`DIAL_TIMEOUT`] instead
-/// of stopping the whole loop.
-const DIAL_PARALLELISM: usize = 12;
-/// The number of slots the periodic scan must leave free for dial-on-demand.
-const DIAL_URGENT_RESERVE: usize = 6;
-/// Per-dial cap. Both transports have internal handshake timeouts; this only
-/// bounds a dial that hangs below them (in live65 one such dial froze session
-/// establishment for the rest of the process lifetime).
+/// Outer safety fuse per dial task. Both transports and the adaptive controller
+/// enforce tighter budgets; this only bounds a dial that hangs below them.
 const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-/// Upper bound of the dial-on-demand backlog. A request that arrives while the
-/// pool is saturated is dropped instead of queued forever; the caller repeats it
-/// on the next send to that peer.
-const DIAL_DEMAND_BACKLOG: usize = 256;
 /// RouterInfos one periodic scan may deep-read.
 ///
 /// Every `netdb.get` clones the whole entry (addresses, properties, canonical
 /// bytes), and the old scan did it for all 30 000+ keys every tick, copying tens
-/// of megabytes every 5 to 15 s to fill a batch of at most [`DIAL_PARALLELISM`]
-/// dials. The scan now walks a rotating window of this many keys, so consecutive
-/// ticks cover the whole table while each tick stays cheap.
+/// of megabytes every 5 to 15 s. The scan now walks a rotating window of this
+/// many keys, so consecutive ticks cover the whole table while each tick stays
+/// cheap.
 const SESSION_SCAN_BUDGET: usize = 512;
 
 /// Reports whether the session pool has reached its pre-emptive dialing cap.
@@ -4655,44 +4779,43 @@ where
     Some(snapshot.await)
 }
 
-/// Peers with a dial in flight, shared with the dial tasks.
-///
-/// The periodic scan reads it so that it cannot start a second handshake to a
-/// peer that is still being dialed: with the cold-start cadence of one scan every
-/// 5 s and dials that may take up to [`DIAL_TIMEOUT`], the same few peers would
-/// otherwise accumulate a dozen concurrent handshakes and hold the whole pool.
-type InFlightDials = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<[u8; 32]>>>;
-
-fn dial_in_flight(set: &InFlightDials, peer: &[u8; 32]) -> bool {
-    set.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(peer)
+/// Outcome of attempting one transport candidate inside `dial_peer_with_budget`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateAttemptOutcome {
+    Succeeded { rtt_ms: u64 },
+    Failed,
+    BudgetCancelled,
+    HalfOpenLimited,
 }
 
-/// When the dial ends, in whatever way it ends (success, failure, panic or
-/// [`DIAL_TIMEOUT`] cancellation), the peer is removed from [`InFlightDials`].
-struct DialGuard {
-    in_flight: InFlightDials,
-    peer: [u8; 32],
+/// Future returned by a testable budgeted dial transport attempt.
+type BudgetedDialFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = CandidateAttemptOutcome> + Send>>;
+
+/// Future returned by a legacy boolean dial transport attempt (kept for existing tests).
+#[cfg(test)]
+type DialFuture = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+
+/// Detailed result of [`dial_peer_with_budget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DialAttemptSummary {
+    outcome: crate::context::DialEnd,
+    half_open_hit: bool,
+    v6_ssu2_ok: u8,
+    v6_ssu2_fail: u8,
+    v6_ntcp2_ok: u8,
+    v6_ntcp2_fail: u8,
 }
 
-impl Drop for DialGuard {
-    fn drop(&mut self) {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.peer);
-    }
-}
-
-/// Starts one dial in the pool. The task owns its admission permit, so the slot
-/// is released when the dial ends, or when [`DIAL_TIMEOUT`] cancels it.
+/// Starts one dial in the pool, returning a [`DialTaskReport`] when finished.
 #[allow(clippy::too_many_arguments)] // One parameter for each wired subsystem.
 fn spawn_dial(
-    dials: &mut JoinSet<()>,
-    in_flight: &InFlightDials,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    dials: &mut JoinSet<crate::context::DialTaskReport>,
     peer: [u8; 32],
+    class: crate::context::DialClass,
+    generation: u64,
+    budget: crate::context::DialBudget,
+    used_ssu2_quota: bool,
     ctx: &RouterContext,
     netdb: &NetDb,
     keys: &RouterKeys,
@@ -4700,82 +4823,112 @@ fn spawn_dial(
     ssu2: &Option<ssu2::Ssu2Handle>,
     demand_wait_ms: Option<u64>,
 ) {
-    let guard = DialGuard {
-        in_flight: std::sync::Arc::clone(in_flight),
-        peer,
-    };
-    in_flight
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(peer);
     let ctx_task = ctx.clone();
     let netdb_task = netdb.clone();
     let keys_task = keys.clone();
     let hooks_task = hooks.clone();
     let ssu2_task = ssu2.clone();
-    ctx.note_dial_started(demand_wait_ms);
-    let started_at = crate::context::transit_diagnostics_enabled().then(std::time::Instant::now);
+    ctx.note_dial_started_classed(class, demand_wait_ms);
+    let diag_epoch = crate::context::transit_diagnostics_enabled()
+        .then(|| i2p_metrics::diag::active_epoch(i2p_metrics::DiagGroup::Transit));
+    let started_at = std::time::Instant::now();
     dials.spawn(async move {
         struct ActiveDialGuard {
             ctx: RouterContext,
-            started_at: Option<std::time::Instant>,
+            diag_epoch: Option<u64>,
+            started_at: std::time::Instant,
             finished: bool,
         }
         impl Drop for ActiveDialGuard {
             fn drop(&mut self) {
                 if !self.finished {
-                    let elapsed = self.started_at.map(|s| s.elapsed().as_millis() as u64);
-                    self.ctx.note_dial_finished(elapsed, false, false);
+                    let elapsed = Some(self.started_at.elapsed().as_millis() as u64);
+                    // Task cancelled/panicked: release active_dials without charging peer profile.
+                    self.ctx.note_dial_finished_outcome(
+                        self.diag_epoch,
+                        elapsed,
+                        crate::context::DialEnd::Skipped,
+                        false,
+                    );
                 }
             }
         }
-        let _guard = guard;
-        let _permit = permit;
         let mut diag_guard = ActiveDialGuard {
             ctx: ctx_task.clone(),
+            diag_epoch,
             started_at,
             finished: false,
         };
         let dial = dial_peer(
             peer,
+            budget,
             ctx_task.clone(),
             netdb_task,
             keys_task,
             hooks_task,
             ssu2_task,
         );
-        let timed_out = tokio::time::timeout(DIAL_TIMEOUT, dial).await.is_err();
-        if timed_out {
-            tracing::warn!("dial attempt timed out; releasing its pool slot");
-            tracing::debug!(peer=?peer, "dial attempt timed out; releasing its pool slot");
-            ctx_task.profiles().connect_failure(&peer).await;
-        }
-        let succeeded = !timed_out && ctx_task.has_session(&peer).await;
-        let elapsed = diag_guard.started_at.map(|s| s.elapsed().as_millis() as u64);
+        let summary = match tokio::time::timeout(DIAL_TIMEOUT, dial).await {
+            Ok(s) => s,
+            Err(_) => {
+                tracing::warn!("dial attempt hit 60 s safety timeout; releasing pool slot");
+                tracing::debug!(peer=?peer, "dial attempt hit 60 s safety timeout");
+                DialAttemptSummary {
+                    outcome: crate::context::DialEnd::TimedOut,
+                    half_open_hit: false,
+                    v6_ssu2_ok: 0,
+                    v6_ssu2_fail: 0,
+                    v6_ntcp2_ok: 0,
+                    v6_ntcp2_fail: 0,
+                }
+            }
+        };
+        let total_ms = started_at.elapsed().as_millis() as u64;
         diag_guard.finished = true;
-        ctx_task.note_dial_finished(elapsed, succeeded, timed_out);
+        ctx_task.note_dial_finished_outcome(
+            diag_epoch,
+            Some(total_ms),
+            summary.outcome,
+            summary.half_open_hit,
+        );
+        crate::context::DialTaskReport {
+            peer,
+            generation,
+            class,
+            outcome: summary.outcome,
+            total_ms,
+            used_ssu2_quota,
+            half_open_hit: summary.half_open_hit,
+            v6_ssu2_ok: summary.v6_ssu2_ok,
+            v6_ssu2_fail: summary.v6_ssu2_fail,
+            v6_ntcp2_ok: summary.v6_ntcp2_ok,
+            v6_ntcp2_fail: summary.v6_ntcp2_fail,
+        }
     });
 }
 
-/// Future returned by a testable dial transport attempt: `true` means the session
-/// was established (the closure already registered it and marked the profile
-/// connected), and `false` lets the caller try the next candidate.
-type DialFuture = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
-
-/// One outbound dial: resolve the peer's RouterInfo, choose a transport (the
-/// reference sets priority SSU2 with 50% probability when both are dialable,
-/// falling back to NTCP2 on failure) and run the handshake.
+/// One outbound dial: resolve the peer's RouterInfo, choose primary transport
+/// (50/50 SSU2 vs NTCP2 when both are dialable, with symmetric fallback to the
+/// other transport on failure) and run within `budget`.
 async fn dial_peer(
     peer_key: [u8; 32],
+    budget: crate::context::DialBudget,
     ctx: RouterContext,
     netdb: NetDb,
     keys: RouterKeys,
     hooks: std::sync::Arc<Hooks>,
     ssu2: Option<ssu2::Ssu2Handle>,
-) {
+) -> DialAttemptSummary {
     if ctx.blocklist().is_hash_blocked(&peer_key) {
         tracing::debug!(peer=?peer_key, "skipping outbound dial: RouterHash is blocklisted");
-        return;
+        return DialAttemptSummary {
+            outcome: crate::context::DialEnd::Skipped,
+            half_open_hit: false,
+            v6_ssu2_ok: 0,
+            v6_ssu2_fail: 0,
+            v6_ntcp2_ok: 0,
+            v6_ntcp2_fail: 0,
+        };
     }
     let caps = dial_family_caps(&ctx, ssu2.as_ref());
     let ctx_ssu2 = ctx.clone();
@@ -4784,23 +4937,23 @@ async fn dial_peer(
     let keys_ntcp2 = keys.clone();
     let hooks_ntcp2 = hooks.clone();
     let prefer_ssu2 = rand::random::<bool>();
-    dial_peer_with(
+    dial_peer_with_budget(
         peer_key,
         &ctx,
         &netdb,
         caps,
         prefer_ssu2,
-        move |candidate: Ssu2DialCandidate| -> DialFuture {
+        budget,
+        move |candidate: Ssu2DialCandidate, cand_timeout: std::time::Duration| -> BudgetedDialFuture {
             let ctx = ctx_ssu2.clone();
             let handle = ssu2_handle.clone();
             Box::pin(async move {
                 let Some(handle) = handle else {
-                    return false;
+                    return CandidateAttemptOutcome::Failed;
                 };
                 tracing::debug!(peer=?peer_key, addr=%candidate.addr, "attempting outbound SSU2 session");
-                let dial_start = std::time::Instant::now();
                 match handle
-                    .dial(
+                    .dial_with_timeout(
                         candidate.addr,
                         candidate.static_key,
                         candidate.intro_key,
@@ -4808,35 +4961,57 @@ async fn dial_peer(
                         candidate.mtu,
                         candidate.pq_version,
                         candidate.fallback_pq512,
+                        cand_timeout,
                     )
                     .await
                 {
-                    Ok(()) => {
+                    Ok(rtt_ms) => {
                         tracing::info!("outbound SSU2 session established");
                         tracing::debug!(
                             peer=?peer_key,
                             addr=%candidate.addr,
+                            rtt_ms,
                             "outbound SSU2 session established"
                         );
-                        ctx.profiles()
-                            .record_dial_rtt(&peer_key, dial_start.elapsed().as_millis() as u64)
-                            .await;
+                        ctx.profiles().record_dial_rtt(&peer_key, rtt_ms).await;
                         ctx.profiles().connected(&peer_key).await;
-                        true
+                        CandidateAttemptOutcome::Succeeded { rtt_ms }
                     }
-                    Err(e) => {
+                    Err(ssu2::Ssu2DialError::HalfOpenLimitReached(_)) => {
+                        tracing::debug!(
+                            peer=?peer_key,
+                            addr=%candidate.addr,
+                            "SSU2 outbound half-open limit reached"
+                        );
+                        CandidateAttemptOutcome::HalfOpenLimited
+                    }
+                    Err(ssu2::Ssu2DialError::HandshakeTimeout) => {
+                        tracing::debug!(
+                            peer=?peer_key,
+                            addr=%candidate.addr,
+                            timeout_ms = cand_timeout.as_millis() as u64,
+                            "SSU2 handshake timed out"
+                        );
+                        // Truncated below the full 15 s transport timeout: do not blame the peer.
+                        if cand_timeout < std::time::Duration::from_secs(15) {
+                            CandidateAttemptOutcome::BudgetCancelled
+                        } else {
+                            CandidateAttemptOutcome::Failed
+                        }
+                    }
+                    Err(ssu2::Ssu2DialError::Failed(e)) => {
                         tracing::warn!(error=%e, "SSU2 handshake failed");
                         tracing::debug!(
                             peer=?peer_key,
                             addr=%candidate.addr,
                             "SSU2 handshake failed"
                         );
-                        false
+                        CandidateAttemptOutcome::Failed
                     }
                 }
             })
         },
-        move |candidate: Ntcp2DialCandidate| -> DialFuture {
+        move |candidate: Ntcp2DialCandidate, cand_timeout: std::time::Duration| -> BudgetedDialFuture {
             let ctx = ctx_ntcp2.clone();
             let keys = keys_ntcp2.clone();
             let hooks = hooks_ntcp2.clone();
@@ -4867,20 +5042,28 @@ async fn dial_peer(
                 let local_ri = ctx.local_routerinfo_bytes().await;
                 let responder_pub = x25519_dalek::PublicKey::from(candidate.static_key);
                 let dial_start = std::time::Instant::now();
-                match i2p_transport_ntcp2::open_session_with_incoming_probed(
-                    &addr_str,
-                    &keys,
-                    &responder_pub,
-                    &peer_key,
-                    &candidate.iv,
-                    &local_ri,
-                    variant,
-                    Some(hooks.clone() as std::sync::Arc<dyn i2p_transport_ntcp2::TransportHooks>),
+                // Bound strictly the network connect+handshake phase; never cancel mid-registration.
+                let net_res = tokio::time::timeout(
+                    cand_timeout,
+                    i2p_transport_ntcp2::open_session_with_incoming_probed(
+                        &addr_str,
+                        &keys,
+                        &responder_pub,
+                        &peer_key,
+                        &candidate.iv,
+                        &local_ri,
+                        variant,
+                        Some(
+                            hooks.clone()
+                                as std::sync::Arc<dyn i2p_transport_ntcp2::TransportHooks>,
+                        ),
+                    ),
                 )
-                .await
-                {
-                    Ok((tx_out, mut rx_in, backlog)) => {
-                        let tx_watch = tx_out.clone();
+                .await;
+                match net_res {
+                    Ok(Ok((tx_out, mut rx_in, backlog))) => {
+                        let rtt_ms = dial_start.elapsed().as_millis() as u64;
+                        let tx_weak = tx_out.downgrade();
                         ctx.note_session(
                             peer_key,
                             crate::context::SessionMeta::new(
@@ -4888,11 +5071,13 @@ async fn dial_peer(
                                 true,
                             ),
                         );
-                        if let Some(old) = ctx.register_session(peer_key, tx_out.clone()).await {
+                        if let Some(old) = ctx.register_session(peer_key, tx_out).await {
                             drop(old);
                             tracing::debug!(peer=?peer_key, "replaced existing session for peer");
                         }
-                        ctx.set_backlog_probe(peer_key, &tx_out, backlog);
+                        if let Some(tx_ref) = tx_weak.upgrade() {
+                            ctx.set_backlog_probe(peer_key, &tx_ref, backlog);
+                        }
                         let ctx2 = ctx.clone();
                         let hooks2 = hooks.clone();
                         tokio::spawn(async move {
@@ -4905,37 +5090,501 @@ async fn dial_peer(
                                     msg.exp_ms,
                                 );
                             }
-                            ctx2.remove_session_if(&peer_key, &tx_watch).await;
+                            if let Some(tx_ref) = tx_weak.upgrade() {
+                                ctx2.remove_session_if(&peer_key, &tx_ref).await;
+                            }
                         });
                         tracing::info!("outbound NTCP2 session established");
                         tracing::debug!(
                             peer=?peer_key,
                             addr=%addr_str,
+                            rtt_ms,
                             "outbound NTCP2 session established"
                         );
-                        ctx.profiles()
-                            .record_dial_rtt(&peer_key, dial_start.elapsed().as_millis() as u64)
-                            .await;
+                        ctx.profiles().record_dial_rtt(&peer_key, rtt_ms).await;
                         ctx.profiles().connected(&peer_key).await;
-                        true
+                        CandidateAttemptOutcome::Succeeded { rtt_ms }
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         tracing::warn!(error=%e, "NTCP2 handshake failed");
                         tracing::debug!(peer=?peer_key, addr=%addr_str, "NTCP2 handshake failed");
-                        false
+                        CandidateAttemptOutcome::Failed
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            peer=?peer_key,
+                            addr=%addr_str,
+                            timeout_ms = cand_timeout.as_millis() as u64,
+                            "NTCP2 attempt cut short by candidate budget"
+                        );
+                        // Truncated below NTCP2's full 10 s connect timeout: do not blame the peer.
+                        if cand_timeout < std::time::Duration::from_secs(10) {
+                            CandidateAttemptOutcome::BudgetCancelled
+                        } else {
+                            CandidateAttemptOutcome::Failed
+                        }
                     }
                 }
             })
         },
     )
-    .await;
+    .await
 }
 
-/// The dial policy shared by production and tests collects every valid candidate of
-/// the peer, tries the selected transport's alternatives in order, falls back from
-/// SSU2 to NTCP2 on failure, and charges at most one `connect_failure` when every
-/// attempted candidate fails. A peer with no locally usable family is skipped
-/// without penalizing its profile.
+/// Budgeted dial policy shared by production and tests:
+/// - collects every valid SSU2 and NTCP2 candidate allowed by local family gates;
+/// - tries the selected primary transport first and falls back **symmetrically**
+///   (`SSU2 -> NTCP2` and `NTCP2 -> SSU2`);
+/// - when `budget.max_candidates == 2` and both transports are available, tries one
+///   candidate from each transport so two addresses of one transport cannot exhaust
+///   the entire budget;
+/// - charges at most one `connect_failure` **only** when all attempted candidates
+///   failed with genuine network/protocol errors or full transport timeouts, never
+///   on `BudgetCancelled`, `HalfOpenLimited`, or concurrent `AlreadyConnected`.
+#[allow(clippy::too_many_arguments)]
+async fn dial_peer_with_budget<FS, FN>(
+    peer_key: [u8; 32],
+    ctx: &RouterContext,
+    netdb: &NetDb,
+    caps: DialFamilyCaps,
+    prefer_ssu2: bool,
+    budget: crate::context::DialBudget,
+    mut dial_ssu2: FS,
+    mut dial_ntcp2: FN,
+) -> DialAttemptSummary
+where
+    FS: FnMut(Ssu2DialCandidate, std::time::Duration) -> BudgetedDialFuture,
+    FN: FnMut(Ntcp2DialCandidate, std::time::Duration) -> BudgetedDialFuture,
+{
+    let mut summary = DialAttemptSummary {
+        outcome: crate::context::DialEnd::Skipped,
+        half_open_hit: false,
+        v6_ssu2_ok: 0,
+        v6_ssu2_fail: 0,
+        v6_ntcp2_ok: 0,
+        v6_ntcp2_fail: 0,
+    };
+
+    if ctx.has_session(&peer_key).await {
+        summary.outcome = crate::context::DialEnd::AlreadyConnected;
+        return summary;
+    }
+
+    // The dial key is the RouterHash: sessions, profiles and NetDB entries all use
+    // it, so no translation is needed.
+    let ri = match netdb.get(&peer_key).await {
+        Some(ri) => ri,
+        None => {
+            tracing::debug!(peer=?peer_key, "peer disappeared from NetDB");
+            return summary;
+        }
+    };
+    if ctx.blocklist().is_router_blocked(&ri) {
+        tracing::debug!(peer=?peer_key, "skipping outbound dial: peer is blocklisted");
+        return summary;
+    }
+    let plan = collect_dial_candidates(&ri, caps);
+    if plan.is_empty() {
+        tracing::debug!(peer=?peer_key, "peer has no dialable address");
+        ctx.note_dial_no_candidate(&peer_key);
+        return summary;
+    }
+    ctx.profiles()
+        .observe_caps(&peer_key, &ri.capabilities())
+        .await;
+
+    let plan_had_ssu2 = !plan.ssu2.is_empty();
+    let ssu2_cands = if budget.allow_ssu2 {
+        plan.ssu2
+    } else {
+        Vec::new()
+    };
+    let ntcp2_cands = plan.ntcp2;
+    let ssu2_has_v4 = ssu2_cands.iter().any(|c| c.addr.is_ipv4());
+    let ntcp2_has_v4 = ntcp2_cands.iter().any(|c| c.addr.is_ipv4());
+
+    enum Candidate {
+        Ssu2(Ssu2DialCandidate),
+        Ntcp2(Ntcp2DialCandidate),
+    }
+    impl Candidate {
+        fn transport(&self) -> crate::context::DialTransport {
+            match self {
+                Self::Ssu2(_) => crate::context::DialTransport::Ssu2,
+                Self::Ntcp2(_) => crate::context::DialTransport::Ntcp2,
+            }
+        }
+        fn is_v6(&self) -> bool {
+            match self {
+                Self::Ssu2(c) => c.addr.is_ipv6(),
+                Self::Ntcp2(c) => c.addr.is_ipv6(),
+            }
+        }
+    }
+
+    let ssu2_available = !ssu2_cands.is_empty();
+    let ntcp2_available = !ntcp2_cands.is_empty();
+    if !ssu2_available && !ntcp2_available {
+        // Only SSU2 was available, and SSU2 quota was saturated.
+        summary.outcome = if !budget.allow_ssu2 && plan_had_ssu2 {
+            crate::context::DialEnd::HalfOpenLimited
+        } else {
+            crate::context::DialEnd::Skipped
+        };
+        return summary;
+    }
+
+    let ssu2_first = ssu2_available && (!ntcp2_available || prefer_ssu2);
+    let primary_transport = if ssu2_first {
+        crate::context::DialTransport::Ssu2
+    } else {
+        crate::context::DialTransport::Ntcp2
+    };
+
+    let mut ordered: Vec<Candidate> = Vec::with_capacity(ssu2_cands.len() + ntcp2_cands.len());
+    if budget.max_candidates == 2 && ssu2_available && ntcp2_available {
+        // Reserve the second slot for the other transport so two addresses of one
+        // transport cannot consume the entire 2-candidate budget.
+        let mut s_it = ssu2_cands.into_iter();
+        let mut n_it = ntcp2_cands.into_iter();
+        if ssu2_first {
+            if let Some(c) = s_it.next() {
+                ordered.push(Candidate::Ssu2(c));
+            }
+            if let Some(c) = n_it.next() {
+                ordered.push(Candidate::Ntcp2(c));
+            }
+        } else {
+            if let Some(c) = n_it.next() {
+                ordered.push(Candidate::Ntcp2(c));
+            }
+            if let Some(c) = s_it.next() {
+                ordered.push(Candidate::Ssu2(c));
+            }
+        }
+    } else if ssu2_first {
+        ordered.extend(ssu2_cands.into_iter().map(Candidate::Ssu2));
+        ordered.extend(ntcp2_cands.into_iter().map(Candidate::Ntcp2));
+    } else {
+        ordered.extend(ntcp2_cands.into_iter().map(Candidate::Ntcp2));
+        ordered.extend(ssu2_cands.into_iter().map(Candidate::Ssu2));
+    }
+
+    if ordered.len() > budget.max_candidates {
+        ordered.truncate(budget.max_candidates);
+    }
+
+    let overall_deadline = std::time::Instant::now() + budget.total_timeout;
+    let mut real_failure = false;
+    let mut any_budget_cancelled = false;
+
+    let compute_timeout = |transport: crate::context::DialTransport,
+                           is_v6: bool,
+                           rem: std::time::Duration|
+     -> std::time::Duration {
+        let mut cand_timeout = budget.candidate_timeout.min(rem);
+        // Apply optional IPv6 degradation cap only when an IPv4 candidate also exists.
+        if is_v6 {
+            match transport {
+                crate::context::DialTransport::Ssu2 if ssu2_has_v4 => {
+                    if let Some(cap) = budget.ipv6_ssu2_cap_ms {
+                        cand_timeout = cand_timeout.min(std::time::Duration::from_millis(cap));
+                    }
+                }
+                crate::context::DialTransport::Ntcp2 if ntcp2_has_v4 => {
+                    if let Some(cap) = budget.ipv6_ntcp2_cap_ms {
+                        cand_timeout = cand_timeout.min(std::time::Duration::from_millis(cap));
+                    }
+                }
+                _ => {}
+            }
+        }
+        cand_timeout
+    };
+
+    let mut ordered_iter = ordered.into_iter().peekable();
+
+    // Happy Eyeballs staggered dual-transport race for tight budgets: when both
+    // SSU2 and NTCP2 candidates are available under a short budget
+    // (`second_transport_reserve_ms > 0`), start the primary transport immediately
+    // and launch the secondary transport after a 400 ms stagger if the primary
+    // has not settled yet. Whichever succeeds first cancels the other cleanly
+    // (cancel-safe via `PendingDialAbortGuard` for SSU2 and TCP drop for NTCP2).
+    let use_staggered_race = budget.second_transport_reserve_ms > 0
+        && ssu2_available
+        && ntcp2_available
+        && ordered_iter.len() >= 2;
+
+    if use_staggered_race {
+        let cand0 = ordered_iter.next().expect("len >= 2");
+        let cand1 = ordered_iter.next().expect("len >= 2");
+        let t0 = cand0.transport();
+        let v6_0 = cand0.is_v6();
+        let t1 = cand1.transport();
+        let v6_1 = cand1.is_v6();
+
+        if let Some(rem0) = overall_deadline.checked_duration_since(std::time::Instant::now()) {
+            if !rem0.is_zero() {
+                let to0 = compute_timeout(t0, v6_0, rem0);
+                let mut fut0 = match cand0 {
+                    Candidate::Ssu2(c) => dial_ssu2(c, to0),
+                    Candidate::Ntcp2(c) => dial_ntcp2(c, to0),
+                };
+                // 400 ms sits comfortably above median single-transport RTT (~260 ms),
+                // so healthy primary dials finish without ever starting a second dial.
+                let stagger = std::time::Duration::from_millis(400).min(rem0 / 3);
+                let mut res0_opt: Option<CandidateAttemptOutcome> = None;
+
+                tokio::select! {
+                    biased;
+                    r0 = &mut fut0 => {
+                        res0_opt = Some(r0);
+                    }
+                    _ = tokio::time::sleep(stagger) => {}
+                }
+
+                let mut apply_non_success =
+                    |res: CandidateAttemptOutcome,
+                     transport: crate::context::DialTransport,
+                     is_v6: bool,
+                     cand_timeout: std::time::Duration| {
+                        match res {
+                            CandidateAttemptOutcome::Succeeded { .. } => {}
+                            CandidateAttemptOutcome::Failed => {
+                                real_failure = true;
+                                if is_v6 {
+                                    match transport {
+                                        crate::context::DialTransport::Ssu2 => {
+                                            summary.v6_ssu2_fail =
+                                                summary.v6_ssu2_fail.saturating_add(1);
+                                        }
+                                        crate::context::DialTransport::Ntcp2 => {
+                                            summary.v6_ntcp2_fail =
+                                                summary.v6_ntcp2_fail.saturating_add(1);
+                                        }
+                                    }
+                                }
+                            }
+                            CandidateAttemptOutcome::BudgetCancelled => {
+                                any_budget_cancelled = true;
+                                if is_v6 && cand_timeout >= std::time::Duration::from_millis(1_500)
+                                {
+                                    match transport {
+                                        crate::context::DialTransport::Ssu2 => {
+                                            summary.v6_ssu2_fail =
+                                                summary.v6_ssu2_fail.saturating_add(1);
+                                        }
+                                        crate::context::DialTransport::Ntcp2 => {
+                                            summary.v6_ntcp2_fail =
+                                                summary.v6_ntcp2_fail.saturating_add(1);
+                                        }
+                                    }
+                                }
+                            }
+                            CandidateAttemptOutcome::HalfOpenLimited => {
+                                summary.half_open_hit = true;
+                            }
+                        }
+                    };
+
+                let mut winner: Option<(u64, crate::context::DialTransport, bool)> = None;
+                if let Some(r0) = res0_opt {
+                    if let CandidateAttemptOutcome::Succeeded { rtt_ms } = r0 {
+                        winner = Some((rtt_ms, t0, v6_0));
+                    } else {
+                        apply_non_success(r0, t0, v6_0, to0);
+                        // Primary finished early without succeeding: run secondary immediately.
+                        if let Some(rem1) =
+                            overall_deadline.checked_duration_since(std::time::Instant::now())
+                        {
+                            if !rem1.is_zero() {
+                                let to1 = compute_timeout(t1, v6_1, rem1);
+                                let r1 = match cand1 {
+                                    Candidate::Ssu2(c) => dial_ssu2(c, to1).await,
+                                    Candidate::Ntcp2(c) => dial_ntcp2(c, to1).await,
+                                };
+                                if let CandidateAttemptOutcome::Succeeded { rtt_ms } = r1 {
+                                    winner = Some((rtt_ms, t1, v6_1));
+                                } else {
+                                    apply_non_success(r1, t1, v6_1, to1);
+                                }
+                            } else {
+                                any_budget_cancelled = true;
+                            }
+                        } else {
+                            any_budget_cancelled = true;
+                        }
+                    }
+                } else {
+                    // Stagger elapsed with primary still in flight: launch secondary concurrently.
+                    let rem1 = overall_deadline
+                        .checked_duration_since(std::time::Instant::now())
+                        .unwrap_or_default();
+                    if rem1.is_zero() {
+                        any_budget_cancelled = true;
+                    } else {
+                        let to1 = compute_timeout(t1, v6_1, rem1);
+                        let mut fut1 = match cand1 {
+                            Candidate::Ssu2(c) => dial_ssu2(c, to1),
+                            Candidate::Ntcp2(c) => dial_ntcp2(c, to1),
+                        };
+                        let mut done0 = false;
+                        let mut done1 = false;
+                        while !done0 || !done1 {
+                            tokio::select! {
+                                r0 = &mut fut0, if !done0 => {
+                                    done0 = true;
+                                    if let CandidateAttemptOutcome::Succeeded { rtt_ms } = r0 {
+                                        winner = Some((rtt_ms, t0, v6_0));
+                                        break;
+                                    }
+                                    apply_non_success(r0, t0, v6_0, to0);
+                                }
+                                r1 = &mut fut1, if !done1 => {
+                                    done1 = true;
+                                    if let CandidateAttemptOutcome::Succeeded { rtt_ms } = r1 {
+                                        winner = Some((rtt_ms, t1, v6_1));
+                                        break;
+                                    }
+                                    apply_non_success(r1, t1, v6_1, to1);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some((rtt_ms, transport, is_v6)) = winner {
+                    if is_v6 {
+                        match transport {
+                            crate::context::DialTransport::Ssu2 => {
+                                summary.v6_ssu2_ok = summary.v6_ssu2_ok.saturating_add(1);
+                            }
+                            crate::context::DialTransport::Ntcp2 => {
+                                summary.v6_ntcp2_ok = summary.v6_ntcp2_ok.saturating_add(1);
+                            }
+                        }
+                    }
+                    ctx.profiles().connected(&peer_key).await;
+                    ctx.clear_dial_soft_backoff(&peer_key);
+                    summary.outcome = crate::context::DialEnd::Succeeded {
+                        rtt_ms,
+                        transport,
+                        is_v6,
+                        fallback_used: transport != primary_transport,
+                    };
+                    return summary;
+                }
+            } else {
+                any_budget_cancelled = true;
+            }
+        } else {
+            any_budget_cancelled = true;
+        }
+    }
+
+    for cand in ordered_iter {
+        let now = std::time::Instant::now();
+        let Some(rem) = overall_deadline.checked_duration_since(now) else {
+            any_budget_cancelled = true;
+            break;
+        };
+        if rem.is_zero() {
+            any_budget_cancelled = true;
+            break;
+        }
+
+        let transport = cand.transport();
+        let is_v6 = cand.is_v6();
+        let cand_timeout = compute_timeout(transport, is_v6, rem);
+
+        let res = match cand {
+            Candidate::Ssu2(c) => dial_ssu2(c, cand_timeout).await,
+            Candidate::Ntcp2(c) => dial_ntcp2(c, cand_timeout).await,
+        };
+
+        match res {
+            CandidateAttemptOutcome::Succeeded { rtt_ms } => {
+                if is_v6 {
+                    match transport {
+                        crate::context::DialTransport::Ssu2 => {
+                            summary.v6_ssu2_ok = summary.v6_ssu2_ok.saturating_add(1);
+                        }
+                        crate::context::DialTransport::Ntcp2 => {
+                            summary.v6_ntcp2_ok = summary.v6_ntcp2_ok.saturating_add(1);
+                        }
+                    }
+                }
+                // Re-assert connected after fallback success so an async `on_unreachable`
+                // from an earlier NTCP2 crypto failure cannot leave the peer banned.
+                ctx.profiles().connected(&peer_key).await;
+                ctx.clear_dial_soft_backoff(&peer_key);
+                summary.outcome = crate::context::DialEnd::Succeeded {
+                    rtt_ms,
+                    transport,
+                    is_v6,
+                    fallback_used: transport != primary_transport,
+                };
+                return summary;
+            }
+            CandidateAttemptOutcome::Failed => {
+                real_failure = true;
+                if is_v6 {
+                    match transport {
+                        crate::context::DialTransport::Ssu2 => {
+                            summary.v6_ssu2_fail = summary.v6_ssu2_fail.saturating_add(1);
+                        }
+                        crate::context::DialTransport::Ntcp2 => {
+                            summary.v6_ntcp2_fail = summary.v6_ntcp2_fail.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            CandidateAttemptOutcome::BudgetCancelled => {
+                any_budget_cancelled = true;
+                // A >=1.5 s silent IPv6 timeout is a valid degradation sample for
+                // `Ipv6Tracker` so broken outbound IPv6 still trips the cap under short budgets.
+                if is_v6 && cand_timeout >= std::time::Duration::from_millis(1_500) {
+                    match transport {
+                        crate::context::DialTransport::Ssu2 => {
+                            summary.v6_ssu2_fail = summary.v6_ssu2_fail.saturating_add(1);
+                        }
+                        crate::context::DialTransport::Ntcp2 => {
+                            summary.v6_ntcp2_fail = summary.v6_ntcp2_fail.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            CandidateAttemptOutcome::HalfOpenLimited => {
+                summary.half_open_hit = true;
+            }
+        }
+    }
+
+    // Check whether an inbound session appeared while we were dialing.
+    if ctx.has_session(&peer_key).await {
+        ctx.clear_dial_soft_backoff(&peer_key);
+        summary.outcome = crate::context::DialEnd::AlreadyConnected;
+        return summary;
+    }
+
+    if any_budget_cancelled {
+        ctx.note_dial_budget_cancelled(&peer_key);
+        summary.outcome = crate::context::DialEnd::BudgetCancelled;
+    } else if real_failure {
+        // One `dial_peer` call charges at most one failure when all attempted
+        // candidates failed with real network/protocol errors or full timeouts.
+        ctx.profiles().connect_failure(&peer_key).await;
+        summary.outcome = crate::context::DialEnd::Failed;
+    } else if summary.half_open_hit {
+        summary.outcome = crate::context::DialEnd::HalfOpenLimited;
+    } else {
+        summary.outcome = crate::context::DialEnd::Skipped;
+    }
+    summary
+}
+
+/// Legacy test wrapper around [`dial_peer_with_budget`] with full budgets.
+#[cfg(test)]
 async fn dial_peer_with<FS, FN>(
     peer_key: [u8; 32],
     ctx: &RouterContext,
@@ -4949,54 +5598,45 @@ where
     FS: FnMut(Ssu2DialCandidate) -> DialFuture,
     FN: FnMut(Ntcp2DialCandidate) -> DialFuture,
 {
-    // The dial key is the RouterHash: sessions, profiles and NetDB entries all use
-    // it, so no translation is needed.
-    let ri = match netdb.get(&peer_key).await {
-        Some(ri) => ri,
-        None => {
-            tracing::debug!(peer=?peer_key, "peer disappeared from NetDB");
-            return false;
-        }
+    let budget = crate::context::DialBudget {
+        total_timeout: std::time::Duration::from_secs(60),
+        candidate_timeout: std::time::Duration::from_secs(15),
+        max_candidates: usize::MAX,
+        allow_ssu2: true,
+        second_transport_reserve_ms: 0,
+        ipv6_ssu2_cap_ms: None,
+        ipv6_ntcp2_cap_ms: None,
     };
-    if ctx.blocklist().is_router_blocked(&ri) {
-        tracing::debug!(peer=?peer_key, "skipping outbound dial: peer is blocklisted");
-        return false;
-    }
-    let plan = collect_dial_candidates(&ri, caps);
-    if plan.is_empty() {
-        tracing::debug!(peer=?peer_key, "peer has no dialable address");
-        return false;
-    }
-    ctx.profiles()
-        .observe_caps(&peer_key, &ri.capabilities())
-        .await;
-    let ssu2_available = !plan.ssu2.is_empty();
-    let ntcp2_available = !plan.ntcp2.is_empty();
-    let ssu2_first = ssu2_available && (!ntcp2_available || prefer_ssu2);
-    let mut attempted = false;
-    if ssu2_first {
-        for candidate in plan.ssu2 {
-            attempted = true;
-            if dial_ssu2(candidate).await {
-                return true;
-            }
-        }
-        if ntcp2_available {
-            tracing::debug!(peer=?peer_key, "falling back to NTCP2 after SSU2 failure");
-        }
-    }
-    for candidate in plan.ntcp2 {
-        attempted = true;
-        if dial_ntcp2(candidate).await {
-            return true;
-        }
-    }
-    if attempted {
-        // One `dial_peer` call is one failure regardless of how many transport or
-        // address candidates were tried.
-        ctx.profiles().connect_failure(&peer_key).await;
-    }
-    false
+    let summary = dial_peer_with_budget(
+        peer_key,
+        ctx,
+        netdb,
+        caps,
+        prefer_ssu2,
+        budget,
+        move |cand, _| {
+            let fut = dial_ssu2(cand);
+            Box::pin(async move {
+                if fut.await {
+                    CandidateAttemptOutcome::Succeeded { rtt_ms: 50 }
+                } else {
+                    CandidateAttemptOutcome::Failed
+                }
+            })
+        },
+        move |cand, _| {
+            let fut = dial_ntcp2(cand);
+            Box::pin(async move {
+                if fut.await {
+                    CandidateAttemptOutcome::Succeeded { rtt_ms: 50 }
+                } else {
+                    CandidateAttemptOutcome::Failed
+                }
+            })
+        },
+    )
+    .await;
+    matches!(summary.outcome, crate::context::DialEnd::Succeeded { .. })
 }
 
 #[allow(clippy::too_many_arguments)] // One parameter for each wired subsystem.
@@ -5008,7 +5648,7 @@ fn spawn_session_establisher(
     identity: &IdentityEx,
     hooks: Hooks,
     ssu2: Option<ssu2::Ssu2Handle>,
-    mut connect_rx: tokio::sync::mpsc::UnboundedReceiver<[u8; 32]>,
+    demand_hub: std::sync::Arc<crate::context::DialDemandHub>,
 ) {
     let ctx_clone = ctx.clone();
     let netdb_clone = netdb.clone();
@@ -5019,115 +5659,159 @@ fn spawn_session_establisher(
     let hooks = std::sync::Arc::new(hooks);
 
     tasks.spawn(async move {
-        // The NetDB is allowed to acquire peers before session establishment starts,
-        // which gives the initial reseed time to complete at startup.
-        loop {
-            let all_peers = netdb_clone.snapshot_keys().await;
-            if all_peers.is_empty() {
-                tracing::debug!("NetDB empty, waiting for reseed before session establishment...");
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                continue;
+        struct HubCloseGuard(std::sync::Arc<crate::context::DialDemandHub>);
+        impl Drop for HubCloseGuard {
+            fn drop(&mut self) {
+                self.0.close();
             }
-            break;
         }
+        let _close_guard = HubCloseGuard(std::sync::Arc::clone(&demand_hub));
 
-        // Continuous dial pool: dial-on-demand requests are served the moment they
-        // arrive instead of between rounds, the periodic scan can no longer hold
-        // the loop for up to 120 s, and every dial is bounded on its own.
-        let dial_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(DIAL_PARALLELISM));
-        let mut dials: JoinSet<()> = JoinSet::new();
-        let in_flight: InFlightDials = InFlightDials::default();
-        let mut pending_demand: std::collections::VecDeque<([u8; 32], Option<std::time::Instant>)> =
-            std::collections::VecDeque::new();
+        // Continuous adaptive dial pool: dial-on-demand requests are coalesced in
+        // `demand_hub` and dispatched immediately under Local > Transit > Warmup
+        // priority; periodic maintenance sweeps expired entries every 5 s even
+        // while NetDB is empty or the periodic scan is capped.
+        let mut dials: JoinSet<crate::context::DialTaskReport> = JoinSet::new();
         let mut capped_announced = false;
-        // Rotating start of the periodic NetDB scan window.
         let mut scan_cursor = 0usize;
-        // In a cold start, the first periodic scan runs without delay.
         let mut next_scan = tokio::time::Instant::now();
+        let mut next_maint = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
 
         loop {
-            // Finished dials are reaped first: each completion frees its slot for the next
-            // request.
+            // 1. Reap completed dials first so freed slots are immediately reusable.
             while let Some(res) = dials.try_join_next() {
-                if let Err(e) = res {
-                    tracing::warn!(?e, "session dial task failed");
+                match res {
+                    Ok(report) => {
+                        let ev = demand_hub
+                            .with_controller(|ctrl, now| ctrl.on_dial_finished(&report, now));
+                        ctx_clone.note_dial_controller_events(ev);
+                    }
+                    Err(e) => {
+                        tracing::warn!(?e, "session dial task failed");
+                    }
                 }
             }
 
-            // Dial-on-demand goes before the periodic scan and may take any free slot,
-            // including the `DIAL_URGENT_RESERVE` ones the scan never touches.
-            while let Some((peer, enqueued_at)) = pending_demand.pop_front() {
+            // 2. Sync live `ssu2_half_open_limit` in case settings hot-reloaded it.
+            let h_limit = ctx_clone.config().effective_ssu2_tuning().half_open_limit;
+            demand_hub.with_controller(|ctrl, _| {
+                ctrl.update_ssu2_limit(ssu2.is_some(), h_limit);
+            });
+
+            // 3. Register notification BEFORE draining so no wake-up between drain
+            //    and `select!` can ever be lost.
+            let hub_notified = demand_hub.notified();
+            tokio::pin!(hub_notified);
+
+            // 4. Drain eligible dial-on-demand requests under Local > Transit > Warmup.
+            loop {
+                let (selected, pop_diag, ev) = demand_hub.with_controller(|ctrl, now| {
+                    ctrl.pop_next(now, |peer, class| {
+                        ctx_clone.pending_deadline_bounds(peer, class)
+                    })
+                });
+                ctx_clone.note_dial_dropped_expired(pop_diag.dropped_expired);
+                ctx_clone.note_dial_dropped_low_slack(pop_diag.dropped_low_slack);
+                ctx_clone.note_dial_local_waited_in_flight(pop_diag.local_waited_in_flight);
+                if pop_diag.deferred_no_slot {
+                    ctx_clone.note_dial_deferred_no_slot();
+                }
+                ctx_clone.note_dial_controller_events(ev);
+
+                let Some(sel) = selected else {
+                    break;
+                };
+                let peer = sel.peer;
+
                 if peer == own_hash || ctx_clone.has_session(&peer).await {
+                    demand_hub.with_controller(|ctrl, now| ctrl.abort_selected(&sel, now));
                     if peer != own_hash {
                         ctx_clone.note_dial_skipped_has_session();
+                        // Re-check buffers on `skipped_has_session` so messages queued
+                        // concurrently with registration never stay stranded.
+                        let _ = ctx_clone.flush_pending_if_session_ready(&peer).await;
+                        let _ = ctx_clone.flush_transit_pending_if_session_ready(&peer).await;
                     }
                     continue;
                 }
-                // A dial for this peer is already running: the request is satisfied by the
-                // session it is about to establish (its queued messages are flushed by
-                // `register_session`).
-                if dial_in_flight(&in_flight, &peer) {
-                    ctx_clone.note_dial_skipped_in_flight();
+
+                // Soft transit dial backoff (`BudgetCancelled` streak or `no_candidate`)
+                // applies only to Transit/Warmup; `Local` keeps its full 30 s chance.
+                if sel.class != crate::context::DialClass::Local
+                    && ctx_clone.is_transit_dial_backed_off(&peer)
+                {
+                    demand_hub.with_controller(|ctrl, now| ctrl.abort_selected(&sel, now));
+                    ctx_clone.note_dial_skipped_soft_backoff();
                     continue;
                 }
-                // The unreachable backoff is respected: do not redial a peer that just failed
-                // twice within 8 minutes.
+
                 if ctx_clone.profiles().is_unreachable(&peer).await {
+                    demand_hub.with_controller(|ctrl, now| ctrl.abort_selected(&sel, now));
                     ctx_clone.note_dial_skipped_unreachable();
                     tracing::debug!(peer=?peer, "dial-on-demand: peer in unreachable backoff, skipping");
                     continue;
                 }
-                let slot = std::sync::Arc::clone(&dial_slots).try_acquire_owned();
-                let Ok(permit) = slot else {
-                    ctx_clone.note_dial_deferred_no_slot();
-                    pending_demand.push_front((peer, enqueued_at));
-                    break;
-                };
-                let demand_wait_ms = enqueued_at.map(|t| t.elapsed().as_millis() as u64);
-                tracing::debug!(peer = ?peer, "dial-on-demand: connecting to peer");
+
+                // Re-check live deadline after async profile admission before spawning.
+                if matches!(
+                    sel.class,
+                    crate::context::DialClass::Local | crate::context::DialClass::Transit
+                ) && ctx_clone.pending_deadline_bounds(&peer, sel.class).is_none()
+                {
+                    demand_hub.with_controller(|ctrl, now| ctrl.abort_selected(&sel, now));
+                    ctx_clone.note_dial_dropped_expired(1);
+                    continue;
+                }
+
+                tracing::debug!(peer = ?peer, class = ?sel.class, "dial-on-demand: connecting to peer");
                 spawn_dial(
                     &mut dials,
-                    &in_flight,
-                    permit,
                     peer,
+                    sel.class,
+                    sel.generation,
+                    sel.budget,
+                    sel.used_ssu2_quota,
                     &ctx_clone,
                     &netdb_clone,
                     &keys_clone,
                     &hooks,
                     &ssu2,
-                    demand_wait_ms,
+                    Some(sel.wait_ms),
                 );
             }
 
-            // The periodic pre-emptive scan begins here.
-            let now = tokio::time::Instant::now();
-            if now >= next_scan {
-                // Expired dial-on-demand messages must not wait for the next send
-                // to that peer.
+            // 5. Independent 4 s maintenance sweep: purge expired buffers/demand and
+            //    evaluate AIMD/Vegas windows even when NetDB is empty or scan is capped.
+            let now_inst = tokio::time::Instant::now();
+            if now_inst >= next_maint {
+                next_maint = now_inst + std::time::Duration::from_secs(4);
                 let purged = ctx_clone.purge_expired_pending_sends();
                 if purged > 0 {
                     tracing::debug!(purged, "dial-on-demand: dropped expired queued messages");
                 }
+                let (pruned_demand, ev) = demand_hub.with_controller(|ctrl, now| {
+                    let dropped = ctrl.prune_expired(now, |peer, class| {
+                        ctx_clone.pending_deadline_bounds(peer, class)
+                    });
+                    let ev = ctrl.advance_time(now);
+                    (dropped, ev)
+                });
+                ctx_clone.note_dial_dropped_expired(pruned_demand);
+                ctx_clone.note_dial_controller_events(ev);
+            }
+
+            // 6. Periodic pre-emptive scan.
+            let now = tokio::time::Instant::now();
+            if now >= next_scan {
                 let existing: std::collections::HashSet<[u8; 32]> =
                     ctx_clone.active_peers().await.into_iter().collect();
                 let existing_count = existing.len();
-                // Next scan: aggressively while the pool is empty, lazily once sessions exist.
-                // Scheduled before the scan itself, so that no early exit below can spin this
-                // loop.
                 let scan_delay = if existing_count == 0 {
                     std::time::Duration::from_secs(5)
                 } else {
                     std::time::Duration::from_secs(15)
                 };
                 next_scan = now + scan_delay;
-                // Session-pool cap: once the pool is this large, stop pre-emptive dialing of the
-                // whole NetDB and serve only dial-on-demand requests (below). Unbounded
-                // pre-emptive dialing grew the pool to about 5.7k sessions, the size of the NetDB
-                // (live66); every session costs a pump task and socket buffers, and the 15 s
-                // SSU2 keepalive keeps each one alive forever.
-                // `Config::effective_session_dial_cap` maps both an unset and a cleared (`null`)
-                // field to the same default; an explicit 0 disables the cap.
-                //
                 let dial_cap = ctx_clone.config().effective_session_dial_cap();
                 let preemptively_capped = preemptive_dial_capped(existing_count, dial_cap);
                 if preemptively_capped && !capped_announced {
@@ -5331,27 +6015,26 @@ fn spawn_session_establisher(
                         candidates.len().min(3)
                     };
 
-                    // The dials of this pass then begin: the periodic scan never takes the last
-                    // `DIAL_URGENT_RESERVE` slots.
+                    // The dials of this pass then begin: the periodic scan never touches
+                    // urgent reserve slots or runs while urgent demand is pending.
                     let mut started = 0usize;
                     for (peer_key, ..) in candidates.into_iter().take(batch_size) {
-                        // `existing` only holds established sessions; a peer whose dial is still running
-                        // must not be dialed again.
-                        if dial_in_flight(&in_flight, &peer_key) {
-                            continue;
-                        }
-                        if dial_slots.available_permits() <= DIAL_URGENT_RESERVE {
-                            break;
-                        }
-                        let slot = std::sync::Arc::clone(&dial_slots).try_acquire_owned();
-                        let Ok(permit) = slot else {
+                        let start_info = demand_hub.with_controller(|ctrl, now| {
+                            if ctrl.is_in_flight(&peer_key) || !ctrl.can_start_periodic_scan() {
+                                return None;
+                            }
+                            Some(ctrl.note_periodic_scan_started(peer_key, now))
+                        });
+                        let Some((gen, budget, used_ssu2_quota)) = start_info else {
                             break;
                         };
                         spawn_dial(
                             &mut dials,
-                            &in_flight,
-                            permit,
                             peer_key,
+                            crate::context::DialClass::Warmup,
+                            gen,
+                            budget,
+                            used_ssu2_quota,
                             &ctx_clone,
                             &netdb_clone,
                             &keys_clone,
@@ -5385,33 +6068,25 @@ fn spawn_session_establisher(
                 }
             }
 
-            // The loop then parks until the next scan, a dial-on-demand request or a dial
-            // finishing, whichever comes first.
-            let scan_tick = tokio::time::sleep_until(next_scan);
+            // Park until a coalesced demand notification arrives, a dial finishes,
+            // or the maintenance/scan timer fires.
+            let next_wake = next_scan.min(next_maint);
+            let wake_tick = tokio::time::sleep_until(next_wake);
             tokio::select! {
-                Some(peer) = connect_rx.recv() => {
-                    if pending_demand.len() >= DIAL_DEMAND_BACKLOG {
-                        ctx_clone.note_dial_demand_dropped_backlog();
-                        tracing::warn!(
-                            peer=?peer,
-                            backlog = pending_demand.len(),
-                            "dial-on-demand backlog full; request dropped"
-                        );
-                    } else if !pending_demand.iter().any(|(p, _)| *p == peer) {
-                        ctx_clone.note_dial_demand_enqueued();
-                        let ts = crate::context::transit_diagnostics_enabled()
-                            .then(std::time::Instant::now);
-                        pending_demand.push_back((peer, ts));
-                    } else {
-                        ctx_clone.note_dial_demand_deduped();
-                    }
-                }
+                _ = &mut hub_notified => {}
                 Some(res) = dials.join_next(), if !dials.is_empty() => {
-                    if let Err(e) = res {
-                        tracing::warn!(?e, "session dial task failed");
+                    match res {
+                        Ok(report) => {
+                            let ev = demand_hub
+                                .with_controller(|ctrl, now| ctrl.on_dial_finished(&report, now));
+                            ctx_clone.note_dial_controller_events(ev);
+                        }
+                        Err(e) => {
+                            tracing::warn!(?e, "session dial task failed");
+                        }
                     }
                 }
-                _ = scan_tick => {}
+                _ = wake_tick => {}
             }
         }
     });
@@ -5429,27 +6104,23 @@ fn spawn_session_establisher(
 /// console (`null`) take the same default; `0` disables the cap or the reaper.
 /// NTCP2 sessions need no reaping: they self-close after 120 s without traffic,
 /// following the reference NTCP2 session semantics.
-const SESSION_REAP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
 const SESSION_REAP_BATCH: usize = 24;
-/// How far into the quietest-first list one reap pass looks for closable (SSU2)
-/// peers before giving up for this tick.
-const SESSION_REAP_SCAN: usize = 200;
-/// A peer whose profile shows traffic this recently is never reaped, since
-/// closing a session that is being used right now only makes the router re-dial
-/// it.
+#[cfg(test)]
+const SESSION_REAP_MAX_BATCH: usize = 256;
+#[cfg(test)]
 const SESSION_REAP_FRESH_GUARD_SECS: u64 = 15;
 
-/// Picks up to `batch` reaping candidates from `ranked` (peer, last-traffic
-/// seconds; **ascending**, so the quietest peers come first).
-///
-/// While the pool is over the cap the quietest peers are evicted even when none
-/// of them is fully idle: `session_max` is a cap, and a cap that only applies to
-/// already-idle sessions is not a cap. Measured on the 2026-11-29 soak: with the
-/// previous "stop at the first session fresher than 10 min" rule the pool reached
-/// **2 027 sessions against a `session_max` of 900** and the reaper never closed
-/// one, because on a busy floodfill every peer has recent traffic. Only a
-/// [`SESSION_REAP_FRESH_GUARD_SECS`] window is honoured, which keeps genuinely
-/// active sessions from churning.
+#[cfg(test)]
+fn reap_batch_size(over: usize) -> usize {
+    if over == 0 {
+        return 0;
+    }
+    let scaled = (over / 10).clamp(SESSION_REAP_BATCH, SESSION_REAP_MAX_BATCH);
+    over.min(scaled)
+}
+
+#[cfg(test)]
 fn select_reap_candidates(
     ranked: &[([u8; 32], u64)],
     now: u64,
@@ -5464,84 +6135,162 @@ fn select_reap_candidates(
         .collect()
 }
 
-/// Idle-session rotation: while the session pool is above `session_max`
-/// ([`Config::effective_session_max`]), terminate the quietest SSU2 sessions with
-/// the idle reason (2). Dial-on-demand re-establishes them whenever they are
-/// actually needed again (`ctx.request_connect` and `queue_i2np` on the send
-/// paths), so this only removes peers nothing is talking to.
+/// Transport-neutral unified session-pool manager (`2Q Probation/Protected +
+/// Utility/Cost + ResourcePressure guard`).
+///
+/// Manages both SSU2 and NTCP2 sessions using lock-free per-session activity
+/// counters and active tunnel membership (pinning local first/last hops,
+/// SSU2 introducers, and Proposal 168 bandwidth-reserved transit peers).
+/// When `session_max == 0` (unlimited), trims truly idle probationary SSU2
+/// sessions (matching NTCP2's natural 120 s idle close) and engages automatic
+/// FD/RAM backpressure protection when host resources tighten.
 fn spawn_session_reaper(
     tasks: &mut JoinSet<Result<()>>,
     ctx: &RouterContext,
+    tunnel_mgr: &TunnelManager,
     ssu2: Option<ssu2::Ssu2Handle>,
+    soft_nofile: u64,
 ) {
-    let Some(ssu2) = ssu2 else {
-        return; // Without an SSU2 transport there is nothing to rotate; NTCP2 self-expires.
-    };
     let ctx = ctx.clone();
+    let tunnel_mgr = tunnel_mgr.clone();
     tasks.spawn(async move {
-        let mut ticker = tokio::time::interval(SESSION_REAP_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut jitter_seed: u64 = rand::random();
+        let mut next_wait_secs = session_reaper::REAP_INTERVAL_NORMAL_SECS;
+        let mut prev_mono = std::time::Instant::now();
+        let mut prev_wall = std::time::SystemTime::now();
         loop {
-            ticker.tick().await;
-            let count = ctx.session_count().await;
-            let soft_target = ctx.config().effective_session_max();
-            if soft_target == 0 || count <= soft_target {
-                continue;
-            }
-            let now = std::time::SystemTime::now()
+            tokio::time::sleep(std::time::Duration::from_secs(next_wait_secs)).await;
+            jitter_seed = jitter_seed.wrapping_add(1);
+            let now_mono = std::time::Instant::now();
+            let now_wall = std::time::SystemTime::now();
+            let mono_elapsed_secs = now_mono.duration_since(prev_mono).as_secs_f64();
+            let wall_delta_secs = match now_wall.duration_since(prev_wall) {
+                Ok(d) => d.as_secs_f64(),
+                Err(e) => -e.duration().as_secs_f64(),
+            };
+            prev_mono = now_mono;
+            prev_wall = now_wall;
+
+            let now_secs = now_wall
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            let mut ranked: Vec<([u8; 32], u64)> = Vec::new();
-            for pk in ctx.active_peers().await {
-                let last = ctx.profiles().get(&pk).await.last_traffic_secs();
-                ranked.push((pk, last));
+            let soft_target = ctx.config().effective_session_max();
+            // Flush lock-free SessionActivity byte, goodput, and backlog deltas
+            // into PeerProfiles under a single mutex acquisition per tick.
+            let traffic_deltas = ctx.drain_session_traffic_deltas(now_secs);
+            if !traffic_deltas.is_empty() {
+                ctx.profiles()
+                    .sync_session_traffic_batch(&traffic_deltas)
+                    .await;
             }
-            ranked.sort_by_key(|(_, last)| *last);
-            let over = count - soft_target;
-            let batch = over.min(SESSION_REAP_BATCH);
-            let mut closed = 0usize;
-            // The loop scans past the first `batch` candidates: only peers with an **SSU2**
-            // connection can be closed here (`close_peer_sessions` returns false for a peer
-            // whose session is NTCP2, which has its own 120 s idle timeout), so picking 24
-            // candidates and closing whichever happen to be SSU2 closed **1** per tick on
-            // the 2026-11-29 soak while the pool sat at 2 953 sessions. It walks the
-            // quietest window instead and stops at `batch` real closes.
-            let window = select_reap_candidates(
-                &ranked,
-                now,
-                SESSION_REAP_FRESH_GUARD_SECS,
-                SESSION_REAP_SCAN,
-            );
-            for pk in window {
-                if closed >= batch {
-                    break;
+            let (pinned, transit_counts) = tunnel_mgr.reaper_tunnel_peers().await;
+            let (candidates, ntcp2_count) =
+                ctx.session_reaper_candidates(&pinned, &transit_counts);
+
+            if let Some(drift_secs) =
+                session_reaper::detect_clock_jump_secs(mono_elapsed_secs, wall_delta_secs)
+            {
+                let mut reset_ssu2 = 0usize;
+                let mut reset_ntcp2 = 0usize;
+                for c in &candidates {
+                    match c.transport {
+                        context::SessionTransport::Ssu2 => {
+                            if let Some(ref ssu2) = ssu2 {
+                                if ssu2
+                                    .close_peer_sessions(
+                                        &c.peer,
+                                        i2p_transport_ssu2::transport::TERMINATION_REASON_NORMAL_CLOSE,
+                                    )
+                                    .await
+                                {
+                                    reset_ssu2 += 1;
+                                }
+                            }
+                        }
+                        context::SessionTransport::Ntcp2 => {
+                            if ctx.close_ntcp2_session(&c.peer) {
+                                reset_ntcp2 += 1;
+                            }
+                        }
+                    }
                 }
-                if ssu2
-                    .close_peer_sessions(
-                        &pk,
-                        i2p_transport_ssu2::transport::TERMINATION_REASON_IDLE_TIMEOUT,
-                    )
-                    .await
+                tracing::warn!(
+                    drift_secs = format_args!("{drift_secs:.1}"),
+                    mono_elapsed_secs = format_args!("{mono_elapsed_secs:.1}"),
+                    wall_delta_secs = format_args!("{wall_delta_secs:.1}"),
+                    reset_ssu2,
+                    reset_ntcp2,
+                    "host suspend, VM pause/restore, or large clock jump detected: reset active transport sessions to establish fresh ephemeral keys and timestamps"
+                );
+                next_wait_secs = session_reaper::REAP_INTERVAL_NORMAL_SECS;
+                continue;
+            }
+            // Keep idle NTCP2 sessions carrying live tunnels (local or transit)
+            // alive across the 120 s NTCP2 idle cliff using a legal Padding-only
+            // frame so live tunnels do not drop into `NoSessionTransit`.
+            for c in &candidates {
+                if c.transport == context::SessionTransport::Ntcp2
+                    && (c.is_pinned || c.transit_tunnels > 0)
+                    && c.idle_secs(now_secs) >= 75
                 {
-                    closed += 1;
+                    ctx.request_session_keepalive(&c.peer);
                 }
             }
-            if closed > 0 {
-                // How quiet was the quietest peer we closed? If this age is small the pool is
-                // genuinely busy and the cap is doing real work; if it is large the idle rule
-                // would have sufficed.
-                let quietest_age = ranked
-                    .first()
-                    .map(|(_, last)| now.saturating_sub(*last))
-                    .unwrap_or(0);
-                let sessions = ctx.session_count().await;
+            let pressure = session_reaper::sample_resource_pressure(ntcp2_count, soft_nofile);
+            let plan = session_reaper::plan_evictions(
+                &candidates,
+                soft_target,
+                pressure,
+                now_secs,
+                jitter_seed,
+            );
+
+            ctx.set_session_pool_congestion_pct(plan.session_pool_congestion_pct);
+
+            let mut closed_ssu2 = 0usize;
+            let mut closed_ntcp2 = 0usize;
+            for item in &plan.evictions {
+                match item.transport {
+                    context::SessionTransport::Ssu2 => {
+                        if let Some(ref ssu2) = ssu2 {
+                            if ssu2
+                                .close_peer_sessions(
+                                    &item.peer,
+                                    i2p_transport_ssu2::transport::TERMINATION_REASON_IDLE_TIMEOUT,
+                                )
+                                .await
+                            {
+                                closed_ssu2 += 1;
+                            }
+                        }
+                    }
+                    context::SessionTransport::Ntcp2 => {
+                        if ctx.close_ntcp2_session(&item.peer) {
+                            closed_ntcp2 += 1;
+                        }
+                    }
+                }
+            }
+            let closed = closed_ssu2 + closed_ntcp2;
+            let sessions_after = ctx.session_count().await;
+            next_wait_secs =
+                session_reaper::next_reap_interval_secs(sessions_after, soft_target, &pressure);
+            if closed > 0 || plan.session_pool_congestion_pct > 0 {
                 tracing::info!(
                     closed,
-                    sessions,
+                    closed_ssu2,
+                    closed_ntcp2,
+                    sessions = sessions_after,
                     soft_target,
-                    quietest_age_secs = quietest_age,
-                    "session reaper: closed the quietest SSU2 sessions to hold the cap"
+                    next_wait_secs,
+                    pinned = plan.pinned_count,
+                    probation = plan.probation_count,
+                    protected = plan.protected_count,
+                    congestion_pct = plan.session_pool_congestion_pct,
+                    fd_ratio = format_args!("{:.2}", pressure.fd_ratio),
+                    mem_pressure = format_args!("{:.2}", pressure.mem_pressure),
+                    "session reaper: unified 2Q utility/cost pass"
                 );
             }
         }
@@ -5996,7 +6745,8 @@ fn spawn_congestion_maint(
                     max,
                     items,
                     crate::tunnel::FORWARD_QUEUE_MAX_TOTAL,
-                );
+                )
+                .max(u32::from(ctx_clone.session_pool_congestion_pct()));
                 if level > crate::tunnel::CONGESTION_LEVEL_HIGH {
                     Congestion::High
                 } else if level > crate::tunnel::CONGESTION_LEVEL_MEDIUM {

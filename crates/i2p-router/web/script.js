@@ -590,8 +590,30 @@ function updateUI(data) {
     setText('tunnelsPools', formatNumber(data.pool_count));
     setText('tunnelsTransit', formatNumber(data.transit_tunnels));
     setText('tunnelsUnknownInbound', formatNumber(data.unknown_inbound_data));
-    setText('tunnelsDialQueued', formatNumber(data.dial_queued));
-    setText('tunnelsSendFailed', formatNumber(data.send_failed));
+    if (typeof data.dial_queue_current === 'number') {
+        setText('tunnelsDialQueuedLabel', 'Dial queue (now)');
+        setText('tunnelsDialQueued', formatNumber(data.dial_queue_current));
+        const dqEl = document.getElementById('tunnelsDialQueued');
+        if (dqEl) {
+            const demandDepth = typeof data.dial_demand_depth === 'number' ? data.dial_demand_depth : 0;
+            dqEl.title = `Buffered now: ${formatNumber(data.dial_queue_current)} | Waiting peers: ${formatNumber(demandDepth)} | Lifetime queued: ${formatNumber(data.dial_queued)}`;
+        }
+    } else {
+        setText('tunnelsDialQueuedLabel', 'Dial-queued (total)');
+        setText('tunnelsDialQueued', formatNumber(data.dial_queued));
+    }
+    if (typeof data.local_send_failed === 'number') {
+        setText('tunnelsSendFailed', formatNumber(data.local_send_failed));
+        const sfEl = document.getElementById('tunnelsSendFailed');
+        if (sfEl) {
+            const transitFailed = typeof data.transit_send_failed === 'number'
+                ? data.transit_send_failed
+                : Math.max(0, (data.send_failed || 0) - data.local_send_failed);
+            sfEl.title = `Local first-hop: ${formatNumber(data.local_send_failed)} | Transit refused: ${formatNumber(transitFailed)} | Total: ${formatNumber(data.send_failed)}`;
+        }
+    } else {
+        setText('tunnelsSendFailed', formatNumber(data.send_failed));
+    }
     renderTunnelPools(data);
     if (!localTunnelsLoaded || (data.inbound_tunnels && data.inbound_tunnels.length) ||
         (data.outbound_tunnels && data.outbound_tunnels.length)) {
@@ -3155,7 +3177,7 @@ const fieldHints = {
     "ssu2_token_max_age_secs": 'How long a received SSU2 token stays valid for retries. Live togglable.',
     "ssu2_mtu4": 'Path MTU for IPv4 SSU2 datagrams. Empty = auto-detect from the network interface (Java `MTU.java`), else 1500. Applies immediately.',
     "ssu2_mtu6": 'Path MTU for IPv6 SSU2 datagrams. Empty = auto-detect from the network interface (Java `MTU.java`), else 1500. Applies immediately. A wildcard IPv6 bind follows the egress interface.',
-    "session_max": 'Soft cap on the session pool. Above it the idle reaper closes the quietest sessions (SSU2 idle close). Live togglable.',
+    "session_max": 'Soft cap on the unified NTCP2 + SSU2 session pool. Above it, the 2Q Utility/Cost reaper evicts non-tunnel sessions first (one-shot probation, then idle non-tunnel flows) while pinning local hops, introducers, and Proposal 168 reserved peers, and throttles new transit builds when the tunnel working set approaches the cap. 0 = no fixed cap (natural 120 s idle trim + FD/RAM pressure guard). Live togglable.',
     "session_dial_cap": 'Stop pre-emptive dialing of the whole NetDB once the pool reaches N sessions; peers are then dialed strictly on demand. Live togglable.',
     "exploratory_tunnels": 'Exploratory pool size: how many replacement tunnels of each direction to keep. Live togglable.',
     "exploratory_out_hops": 'Exploratory outbound tunnel length (hops). Live togglable.',
@@ -3251,7 +3273,38 @@ function renderSettings(cfg) {
             grid.appendChild(renderField(key, cfg[key]));
         }
         container.appendChild(grid);
+        if (title === 'Session pool (live-tunable)') {
+            const note = document.createElement('div');
+            note.id = 'session-transit-hint';
+            note.className = 'hint-banner';
+            note.style.cssText = 'display:none;margin:6px 0 10px;padding:8px 10px;border-left:3px solid var(--warn,#d97706);background:rgba(217,119,6,0.08);font-size:0.86rem;line-height:1.4;';
+            container.appendChild(note);
+        }
     }
+    const updateSessionTransitHint = () => {
+        const note = document.getElementById('session-transit-hint');
+        if (!note) return;
+        const smEl = document.getElementById('cfg-session_max');
+        const mtEl = document.getElementById('cfg-max_transit_tunnels');
+        if (!smEl || !mtEl) return;
+        const smDef = configMeta && configMeta.session_max && typeof configMeta.session_max.default === 'number'
+            ? configMeta.session_max.default : 0;
+        const sm = smEl.value === '' ? smDef : Number(smEl.value);
+        const mt = Number(mtEl.value);
+        if (Number.isFinite(sm) && sm > 0 && Number.isFinite(mt) && mt > sm * 2) {
+            note.textContent =
+                `Note: max_transit_tunnels (${mt}) is more than 2× session_max (${sm}). ` +
+                `Because transit tunnels share unique peer sessions, backpressure will softly throttle new transit builds once active tunnel peers approach session_max (~${Math.round(sm * 0.8)} peers), keeping existing tunnels alive. Raise session_max or set it to 0 if you want the full ${mt}-tunnel ceiling.`;
+            note.style.display = 'block';
+        } else {
+            note.style.display = 'none';
+        }
+    };
+    const smInput = document.getElementById('cfg-session_max');
+    const mtInput = document.getElementById('cfg-max_transit_tunnels');
+    if (smInput) smInput.addEventListener('input', updateSessionTransitHint);
+    if (mtInput) mtInput.addEventListener('input', updateSessionTransitHint);
+    updateSessionTransitHint();
 }
 
 // Text built from the router's settings metadata (`/api/config` -> `meta`):

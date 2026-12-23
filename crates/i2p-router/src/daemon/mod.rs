@@ -450,12 +450,21 @@ impl Daemon {
             };
             info!(addr = %addr, "health check endpoint started");
 
+            const MAX_HEALTH_CONCURRENT: usize = 16;
+            const HEALTH_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_HEALTH_CONCURRENT));
+
             loop {
                 match listener.accept().await {
                     Ok((mut stream, _)) => {
+                        let Ok(permit) = std::sync::Arc::clone(&sem).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let daemon = daemon.clone();
                         tokio::spawn(async move {
                             use tokio::io::AsyncWriteExt;
+                            let _permit = permit;
 
                             let status = daemon.status().await;
                             let uptime = daemon.uptime().await.map(|d| d.as_secs()).unwrap_or(0);
@@ -493,7 +502,11 @@ impl Daemon {
                                 body
                             );
 
-                            let _ = stream.write_all(response.as_bytes()).await;
+                            let _ = tokio::time::timeout(
+                                HEALTH_WRITE_TIMEOUT,
+                                stream.write_all(response.as_bytes()),
+                            )
+                            .await;
                         });
                     }
                     Err(e) => {
@@ -556,12 +569,11 @@ fn identify_pid(pid: u32) -> PidCheck {
 /// Computes the target soft `RLIMIT_NOFILE` from `session_max` with headroom for
 /// listeners, local clients (HTTP, SOCKS, I2CP, SAM, BOB and the web console) and
 /// files.
-#[cfg(any(unix, test))]
 pub fn desired_nofile_limit(session_max: usize) -> u64 {
     (session_max as u64)
         .saturating_mul(2)
         .saturating_add(512)
-        .max(4096)
+        .max(16_384)
 }
 
 /// Raises the process soft `RLIMIT_NOFILE` on Unix to the headroom that

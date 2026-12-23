@@ -34,7 +34,7 @@ use i2p_client::{b32_address, LookupCb};
 use i2p_core::destination::LocalDestination;
 use i2p_streaming::stream::Stream;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -48,7 +48,10 @@ const DEFAULT_MAX_CONNECTIONS: usize = 256;
 const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_WAKE_SAFETY_TIMEOUT: Duration = Duration::from_secs(1);
 const HTTP_SERVER_HEAD_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_SERVER_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(60);
 const HTTP_SERVER_MAX_HEAD: usize = 16 * 1024;
+const HTTP_SERVER_MAX_CHUNK_LINE: usize = 4 * 1024;
+const HTTP_SERVER_SEND_HIGH_WATERMARK: usize = 256 * 1024;
 
 fn default_true() -> bool {
     true
@@ -487,54 +490,176 @@ fn parse_access_hash(entry: &str) -> Option<[u8; 32]> {
     None
 }
 
-/// Rewrites the first HTTP request head on an `http_server` tunnel: it removes
-/// every `X-I2P-*` header supplied by the client so a caller cannot spoof an
-/// identity, optionally replaces `Host:` with `host_override`, and optionally
-/// injects the `X-I2P-DestB32` and `X-I2P-DestHash` headers for the known remote
-/// identity.
-pub fn rewrite_http_server_request_head(
+/// Framing mode of an HTTP/1.x request body parsed by an `http_server` tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpRequestBody {
+    None,
+    ContentLength(u64),
+    Chunked,
+}
+
+/// A validated and rewritten HTTP/1.x request head paired with its body framing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RewrittenHttpRequest {
+    head: Vec<u8>,
+    body: HttpRequestBody,
+}
+
+fn has_invalid_header_name_char(name: &str) -> bool {
+    name.is_empty()
+        || name
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'(' | b')' | b'<' | b'>' | b'@' | b',' | b';' | b':' | b'\\' | b'"' | b'/' | b'[' | b']' | b'?' | b'=' | b'{' | b'}'))
+}
+
+fn parse_strict_content_length(val: &str) -> Result<u64> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(anyhow!("invalid Content-Length header value"));
+    }
+    trimmed
+        .parse::<u64>()
+        .map_err(|_| anyhow!("Content-Length overflow"))
+}
+
+/// Strictly parses, validates, and rewrites one HTTP/1.x request head for an
+/// `http_server` tunnel.
+///
+/// Enforces RFC 9112 anti-smuggling rules (rejects `obs-fold`, malformed header
+/// lines, conflicting `Content-Length`/`Transfer-Encoding`, non-chunked
+/// `Transfer-Encoding`, and strips `Upgrade` + all client-supplied `X-I2P-*`
+/// headers) so every pipelined or keep-alive request is sanitized identically.
+fn parse_and_rewrite_http_server_request_head(
     raw_head: &[u8],
     host_override: Option<&str>,
     inject_headers: bool,
     remote_hash: Option<[u8; 32]>,
-) -> Vec<u8> {
-    let text = String::from_utf8_lossy(raw_head);
-    let crlf = raw_head.ends_with(b"\r\n\r\n");
-    let sep = if crlf { "\r\n" } else { "\n" };
-    let mut lines = text.split('\n').map(|l| l.trim_end_matches('\r'));
-    let Some(req_line) = lines.next() else {
-        return raw_head.to_vec();
+) -> Result<RewrittenHttpRequest> {
+    if raw_head.len() > HTTP_SERVER_MAX_HEAD {
+        return Err(anyhow!("HTTP request head exceeds maximum size"));
+    }
+    let sep = if raw_head.ends_with(b"\r\n\r\n") {
+        "\r\n"
+    } else if raw_head.ends_with(b"\n\n") {
+        "\n"
+    } else {
+        return Err(anyhow!("incomplete HTTP request head"));
     };
+    let head_str = std::str::from_utf8(raw_head)
+        .map_err(|_| anyhow!("non-UTF-8 bytes in HTTP request head"))?;
+    let mut lines = head_str.split('\n').map(|l| l.trim_end_matches('\r'));
+    let req_line = lines
+        .next()
+        .filter(|l| !l.is_empty())
+        .ok_or_else(|| anyhow!("empty HTTP request line"))?;
+    if req_line.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(anyhow!("control character in HTTP request line"));
+    }
+    let mut parts = req_line.split(' ');
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    if method.is_empty()
+        || target.is_empty()
+        || !(version == "HTTP/1.1" || version == "HTTP/1.0")
+        || parts.next().is_some()
+        || has_invalid_header_name_char(method)
+    {
+        return Err(anyhow!("malformed HTTP/1.x request line"));
+    }
+
     let mut out = String::with_capacity(raw_head.len() + 128);
     out.push_str(req_line);
     out.push_str(sep);
+
     let mut host_written = false;
+    let mut content_length: Option<u64> = None;
+    let mut is_chunked = false;
+
     for line in lines {
         if line.is_empty() {
             break;
         }
-        if let Some((name, _)) = line.split_once(':') {
-            let lname = name.trim().to_ascii_lowercase();
-            // Nothing the client writes in an `X-I2P-*` header can be trusted, so each
-            // such header is discarded before the head is rebuilt.
-            if lname.starts_with("x-i2p-") {
-                continue;
+        // RFC 9112 §5.2: obsolete line folding is rejected to prevent header smuggling.
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err(anyhow!("obsolete HTTP header folding rejected"));
+        }
+        if line.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err(anyhow!("control character in HTTP header"));
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            return Err(anyhow!("malformed HTTP header line without colon"));
+        };
+        if has_invalid_header_name_char(name) {
+            return Err(anyhow!("invalid HTTP header name"));
+        }
+        let lname = name.to_ascii_lowercase();
+        // Nothing the client writes in an `X-I2P-*` header can be trusted.
+        if lname.starts_with("x-i2p-") {
+            continue;
+        }
+        // Strip `Upgrade` (and `upgrade` tokens from `Connection`) so a client
+        // cannot smuggle past HTTP/1.x framing by requesting an unverified switch.
+        if lname == "upgrade" {
+            continue;
+        }
+        if lname == "connection" {
+            let kept: Vec<&str> = val
+                .split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("upgrade"))
+                .collect();
+            if !kept.is_empty() {
+                out.push_str("Connection: ");
+                out.push_str(&kept.join(", "));
+                out.push_str(sep);
             }
-            if lname == "host" {
-                if let Some(override_host) = host_override {
-                    if !host_written {
-                        out.push_str("Host: ");
-                        out.push_str(override_host);
-                        out.push_str(sep);
-                        host_written = true;
+            continue;
+        }
+        if lname == "content-length" {
+            // Multiple comma-separated or duplicate headers must all agree.
+            for item in val.split(',') {
+                let parsed = parse_strict_content_length(item)?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err(anyhow!("conflicting Content-Length headers"));
                     }
-                    continue;
+                } else {
+                    content_length = Some(parsed);
                 }
+            }
+        }
+        if lname == "transfer-encoding" {
+            if is_chunked {
+                return Err(anyhow!("duplicate Transfer-Encoding header"));
+            }
+            let coding = val.trim();
+            if !coding.eq_ignore_ascii_case("chunked") {
+                return Err(anyhow!("unsupported Transfer-Encoding coding"));
+            }
+            is_chunked = true;
+        }
+        if lname == "host" {
+            if let Some(override_host) = host_override {
+                if !host_written {
+                    out.push_str("Host: ");
+                    out.push_str(override_host);
+                    out.push_str(sep);
+                    host_written = true;
+                }
+                continue;
             }
         }
         out.push_str(line);
         out.push_str(sep);
     }
+
+    if is_chunked && content_length.is_some() {
+        return Err(anyhow!(
+            "conflicting Content-Length and Transfer-Encoding headers"
+        ));
+    }
+
     if let Some(override_host) = host_override {
         if !host_written {
             out.push_str("Host: ");
@@ -553,7 +678,35 @@ pub fn rewrite_http_server_request_head(
         }
     }
     out.push_str(sep);
-    out.into_bytes()
+
+    let body = if is_chunked {
+        HttpRequestBody::Chunked
+    } else if let Some(len) = content_length.filter(|&n| n > 0) {
+        HttpRequestBody::ContentLength(len)
+    } else {
+        HttpRequestBody::None
+    };
+
+    Ok(RewrittenHttpRequest {
+        head: out.into_bytes(),
+        body,
+    })
+}
+
+/// Rewrites an HTTP request head on an `http_server` tunnel: it removes every
+/// `X-I2P-*` header supplied by the client so a caller cannot spoof an identity,
+/// optionally replaces `Host:` with `host_override`, and optionally injects the
+/// `X-I2P-DestB32` and `X-I2P-DestHash` headers for the known remote identity.
+#[cfg(test)]
+pub fn rewrite_http_server_request_head(
+    raw_head: &[u8],
+    host_override: Option<&str>,
+    inject_headers: bool,
+    remote_hash: Option<[u8; 32]>,
+) -> Vec<u8> {
+    parse_and_rewrite_http_server_request_head(raw_head, host_override, inject_headers, remote_hash)
+        .map(|r| r.head)
+        .unwrap_or_default()
 }
 
 /// The manager that owns the lifecycle of every static user tunnel, from the
@@ -1217,48 +1370,337 @@ async fn run_server_tunnel_loop(
     }
 }
 
-async fn read_first_http_head_from_stream(
+/// Async byte source abstraction for `http_server` request framing so both live
+/// I2P `Stream` handles and deterministic in-memory unit tests share the exact
+/// same per-request HTTP/1.x parser and sanitizer.
+struct BufferedHttpReader<S> {
+    source: S,
+    leftover: Vec<u8>,
+}
+
+enum HttpSource {
+    I2pStream {
+        stream: Arc<std::sync::Mutex<Stream>>,
+        read_notify: Arc<tokio::sync::Notify>,
+    },
+    #[cfg(test)]
+    AsyncReader(Box<dyn AsyncRead + Unpin + Send>),
+}
+
+impl HttpSource {
+    fn from_stream(stream: Arc<std::sync::Mutex<Stream>>) -> Result<Self> {
+        let read_notify = {
+            let st = stream
+                .lock()
+                .map_err(|_| anyhow!("stream lock poisoned"))?;
+            st.read_notify()
+        };
+        Ok(Self::I2pStream {
+            stream,
+            read_notify,
+        })
+    }
+
+    async fn read_chunk(&mut self, dst: &mut [u8], deadline: tokio::time::Instant) -> Result<usize> {
+        match self {
+            Self::I2pStream {
+                stream,
+                read_notify,
+            } => loop {
+                let (got, ended) = {
+                    let mut st = stream
+                        .lock()
+                        .map_err(|_| anyhow!("stream lock poisoned"))?;
+                    let n = st.read_some(dst);
+                    let ended = n == 0 && (st.status.is_terminal() || st.is_read_closed());
+                    (n, ended)
+                };
+                if got > 0 {
+                    return Ok(got);
+                }
+                if ended {
+                    return Ok(0);
+                }
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return Err(anyhow!("timed out reading HTTP request data"));
+                }
+                let _ = tokio::time::timeout(rem, read_notify.notified()).await;
+            },
+            #[cfg(test)]
+            Self::AsyncReader(r) => {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return Err(anyhow!("timed out reading HTTP request data"));
+                }
+                let n = tokio::time::timeout(rem, r.read(dst))
+                    .await
+                    .map_err(|_| anyhow!("timed out reading HTTP request data"))??;
+                Ok(n)
+            }
+        }
+    }
+}
+
+fn find_head_end(buf: &[u8]) -> Option<usize> {
+    let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| p + 2);
+    match (crlf, lf) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+impl BufferedHttpReader<HttpSource> {
+    fn new(source: HttpSource) -> Self {
+        Self {
+            source,
+            leftover: Vec::new(),
+        }
+    }
+
+    /// Reads the next complete HTTP/1.x request head, returning `Ok(None)` only
+    /// on a clean EOF between requests. Any oversized or truncated head returns
+    /// `Err` so unrewritten bytes are never forwarded to the backend.
+    async fn read_next_head(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut tmp = [0u8; 4096];
+        loop {
+            if let Some(end) = find_head_end(&self.leftover) {
+                if end > HTTP_SERVER_MAX_HEAD {
+                    return Err(anyhow!("HTTP request head exceeds maximum size"));
+                }
+                let rest = self.leftover.split_off(end);
+                let head = std::mem::replace(&mut self.leftover, rest);
+                return Ok(Some(head));
+            }
+            if self.leftover.len() > HTTP_SERVER_MAX_HEAD {
+                return Err(anyhow!("HTTP request head exceeds maximum size"));
+            }
+            let got = self.source.read_chunk(&mut tmp, deadline).await?;
+            if got == 0 {
+                if self.leftover.is_empty() {
+                    return Ok(None);
+                }
+                return Err(anyhow!("truncated HTTP request head"));
+            }
+            self.leftover.extend_from_slice(&tmp[..got]);
+        }
+    }
+
+    async fn read_line_crlf(&mut self, max_len: usize, timeout: Duration) -> Result<Vec<u8>> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut tmp = [0u8; 1024];
+        loop {
+            if let Some(pos) = self.leftover.iter().position(|&b| b == b'\n') {
+                let end = pos + 1;
+                if end > max_len {
+                    return Err(anyhow!("HTTP chunk/trailer line exceeds limit"));
+                }
+                let rest = self.leftover.split_off(end);
+                let line = std::mem::replace(&mut self.leftover, rest);
+                return Ok(line);
+            }
+            if self.leftover.len() > max_len {
+                return Err(anyhow!("HTTP chunk/trailer line exceeds limit"));
+            }
+            let got = self.source.read_chunk(&mut tmp, deadline).await?;
+            if got == 0 {
+                return Err(anyhow!("unexpected EOF in chunked HTTP request body"));
+            }
+            self.leftover.extend_from_slice(&tmp[..got]);
+        }
+    }
+
+    async fn forward_exact_bytes<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        mut remaining: u64,
+    ) -> Result<()> {
+        let mut tmp = [0u8; 16 * 1024];
+        while remaining > 0 {
+            if !self.leftover.is_empty() {
+                let take = (remaining as usize).min(self.leftover.len());
+                writer.write_all(&self.leftover[..take]).await?;
+                self.leftover.drain(..take);
+                remaining -= take as u64;
+                continue;
+            }
+            let want = (remaining as usize).min(tmp.len());
+            let deadline = tokio::time::Instant::now() + HTTP_SERVER_KEEPALIVE_TIMEOUT;
+            let got = self.source.read_chunk(&mut tmp[..want], deadline).await?;
+            if got == 0 {
+                return Err(anyhow!("unexpected EOF in HTTP request body"));
+            }
+            writer.write_all(&tmp[..got]).await?;
+            remaining -= got as u64;
+        }
+        Ok(())
+    }
+
+    async fn forward_chunked_body<W: AsyncWrite + Unpin>(&mut self, writer: &mut W) -> Result<()> {
+        loop {
+            let size_line = self
+                .read_line_crlf(HTTP_SERVER_MAX_CHUNK_LINE, HTTP_SERVER_KEEPALIVE_TIMEOUT)
+                .await?;
+            let line_str = std::str::from_utf8(&size_line)
+                .map_err(|_| anyhow!("non-UTF-8 chunk size line"))?
+                .trim_end_matches('\n')
+                .trim_end_matches('\r');
+            if line_str
+                .bytes()
+                .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+            {
+                return Err(anyhow!("control character in HTTP chunk size line"));
+            }
+            let size_hex = line_str.split(';').next().unwrap_or("").trim();
+            if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(anyhow!("malformed HTTP chunk size"));
+            }
+            let chunk_size =
+                u64::from_str_radix(size_hex, 16).map_err(|_| anyhow!("chunk size overflow"))?;
+            writer.write_all(&size_line).await?;
+            if chunk_size == 0 {
+                // Consume trailer section up to the terminating blank line,
+                // stripping any client-supplied `X-I2P-*` trailer headers.
+                let mut trailer_bytes = 0usize;
+                loop {
+                    let tline = self
+                        .read_line_crlf(HTTP_SERVER_MAX_CHUNK_LINE, HTTP_SERVER_KEEPALIVE_TIMEOUT)
+                        .await?;
+                    trailer_bytes = trailer_bytes.saturating_add(tline.len());
+                    if trailer_bytes > HTTP_SERVER_MAX_HEAD {
+                        return Err(anyhow!("HTTP chunked trailers exceed maximum size"));
+                    }
+                    let trimmed = std::str::from_utf8(&tline)
+                        .map_err(|_| anyhow!("non-UTF-8 HTTP trailer"))?
+                        .trim_end_matches('\n')
+                        .trim_end_matches('\r');
+                    if trimmed.is_empty() {
+                        writer.write_all(&tline).await?;
+                        return Ok(());
+                    }
+                    if trimmed.starts_with(' ') || trimmed.starts_with('\t') {
+                        return Err(anyhow!("obsolete folding in HTTP trailer rejected"));
+                    }
+                    if trimmed
+                        .bytes()
+                        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+                    {
+                        return Err(anyhow!("control character in HTTP trailer"));
+                    }
+                    let Some((name, _)) = trimmed.split_once(':') else {
+                        return Err(anyhow!("malformed HTTP trailer line"));
+                    };
+                    if has_invalid_header_name_char(name) {
+                        return Err(anyhow!("invalid HTTP trailer name"));
+                    }
+                    if name.to_ascii_lowercase().starts_with("x-i2p-") {
+                        continue;
+                    }
+                    writer.write_all(&tline).await?;
+                }
+            }
+            self.forward_exact_bytes(writer, chunk_size).await?;
+            let crlf = self
+                .read_line_crlf(4, HTTP_SERVER_KEEPALIVE_TIMEOUT)
+                .await?;
+            if crlf != b"\r\n" && crlf != b"\n" {
+                return Err(anyhow!("missing CRLF after HTTP chunk data"));
+            }
+            writer.write_all(&crlf).await?;
+        }
+    }
+}
+
+/// Forwards every HTTP/1.x request from `source` to `writer`, rewriting each
+/// request head (including pipelined and keep-alive requests) and framing its
+/// body strictly so no client-supplied `X-I2P-*` header can ever reach the backend.
+async fn forward_http_server_requests<W: AsyncWrite + Unpin>(
+    source: HttpSource,
+    writer: &mut W,
+    host_override: Option<&str>,
+    inject_headers: bool,
+    remote_hash: Option<[u8; 32]>,
+) -> Result<()> {
+    let mut reader = BufferedHttpReader::new(source);
+    let mut first = true;
+    loop {
+        let timeout = if first {
+            HTTP_SERVER_HEAD_TIMEOUT
+        } else {
+            HTTP_SERVER_KEEPALIVE_TIMEOUT
+        };
+        let Some(raw_head) = reader.read_next_head(timeout).await? else {
+            let _ = writer.shutdown().await;
+            return Ok(());
+        };
+        first = false;
+        let rewritten = parse_and_rewrite_http_server_request_head(
+            &raw_head,
+            host_override,
+            inject_headers,
+            remote_hash,
+        )?;
+        writer.write_all(&rewritten.head).await?;
+        match rewritten.body {
+            HttpRequestBody::None => {}
+            HttpRequestBody::ContentLength(len) => {
+                reader.forward_exact_bytes(writer, len).await?;
+            }
+            HttpRequestBody::Chunked => {
+                reader.forward_chunked_body(writer).await?;
+            }
+        }
+        writer.flush().await?;
+    }
+}
+
+/// Copies backend HTTP responses back to the I2P stream with send-buffer
+/// backpressure matching `i2p_client::pump`.
+async fn forward_backend_to_stream<R: AsyncRead + Unpin>(
+    reader: &mut R,
     stream: &Arc<std::sync::Mutex<Stream>>,
-) -> Result<(Vec<u8>, Vec<u8>)> {
-    let read_notify = {
+) -> Result<()> {
+    let write_notify = {
         let st = stream
             .lock()
             .map_err(|_| anyhow!("stream lock poisoned"))?;
-        st.read_notify()
+        st.write_notify()
     };
-    let deadline = tokio::time::Instant::now() + HTTP_SERVER_HEAD_TIMEOUT;
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
+    let mut buf = vec![0u8; 16 * 1024];
     loop {
-        let (got, ended) = {
-            let mut st = stream
-                .lock()
-                .map_err(|_| anyhow!("stream lock poisoned"))?;
-            let n = st.read_some(&mut tmp);
-            let ended = n == 0 && (st.status.is_terminal() || st.is_read_closed());
-            (n, ended)
-        };
-        if got > 0 {
-            buf.extend_from_slice(&tmp[..got]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                return Ok((buf[..pos + 4].to_vec(), buf[pos + 4..].to_vec()));
+        loop {
+            let (terminal, buffered) = {
+                let st = stream
+                    .lock()
+                    .map_err(|_| anyhow!("stream lock poisoned"))?;
+                (st.status.is_terminal(), st.send_buffered_bytes())
+            };
+            if terminal {
+                return Ok(());
             }
-            if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
-                return Ok((buf[..pos + 2].to_vec(), buf[pos + 2..].to_vec()));
+            if buffered < HTTP_SERVER_SEND_HIGH_WATERMARK {
+                break;
             }
-            if buf.len() > HTTP_SERVER_MAX_HEAD {
-                return Ok((buf, Vec::new()));
+            let _ = tokio::time::timeout(Duration::from_millis(250), write_notify.notified()).await;
+        }
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            if let Ok(mut st) = stream.lock() {
+                st.close();
             }
-            continue;
+            return Ok(());
         }
-        if ended {
-            return Ok((buf, Vec::new()));
+        let mut st = stream
+            .lock()
+            .map_err(|_| anyhow!("stream lock poisoned"))?;
+        if st.status.is_terminal() {
+            return Ok(());
         }
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if rem.is_zero() {
-            return Err(anyhow!("timed out reading HTTP request head"));
-        }
-        let _ = tokio::time::timeout(rem, read_notify.notified()).await;
+        st.send(&buf[..n]);
     }
 }
 
@@ -1286,15 +1728,36 @@ async fn handle_server_tunnel_conn(
     let (mut r, mut w) = tcp.into_split();
 
     if is_http && (host_override.is_some() || inject_headers) {
-        let (raw_head, trailing) = read_first_http_head_from_stream(lease.handle()).await?;
-        if !raw_head.is_empty() {
-            let rewritten =
-                rewrite_http_server_request_head(&raw_head, host_override, inject_headers, remote_hash);
-            w.write_all(&rewritten).await?;
-            if !trailing.is_empty() {
-                w.write_all(&trailing).await?;
+        let stream_handle = Arc::clone(lease.handle());
+        let source = HttpSource::from_stream(Arc::clone(&stream_handle))?;
+        let req_fut = forward_http_server_requests(
+            source,
+            &mut w,
+            host_override,
+            inject_headers,
+            remote_hash,
+        );
+        let resp_fut = forward_backend_to_stream(&mut r, &stream_handle);
+        tokio::pin!(req_fut);
+        tokio::pin!(resp_fut);
+        let mut req_done = false;
+        loop {
+            tokio::select! {
+                res = &mut resp_fut => {
+                    if let Err(e) = res {
+                        lease.mark_abort();
+                        return Err(e);
+                    }
+                    return Ok(());
+                }
+                res = &mut req_fut, if !req_done => {
+                    req_done = true;
+                    if let Err(e) = res {
+                        lease.mark_abort();
+                        return Err(e);
+                    }
+                }
             }
-            w.flush().await?;
         }
     }
 

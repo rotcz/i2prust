@@ -2518,71 +2518,144 @@ fn pick_lease(remote: &mut RemoteDestination, now: u64) -> Option<Lease2> {
 /// The same choice as [`pick_lease`], with the pinning policy given
 /// explicitly so that the A/B arms can be tested without touching the process
 /// environment.
+///
+/// Works over fixed stack index arrays for standard LeaseSet2 sets (<= 16
+/// leases) instead of allocating 4–5 `Vec<Lease2>` copies per outbound batch
+/// while holding `destination.lock()`.
 fn pick_lease_with(remote: &mut RemoteDestination, now: u64, pin: bool) -> Option<Lease2> {
-    let valid: Vec<Lease2> = remote
-        .ls2
-        .leases
-        .iter()
-        .filter(|l| l.is_valid_at(now))
-        .copied()
-        .collect();
-    // A lease that expires in a second or two is dead by the time the SYN reaches
-    // its gateway, for the gateway has already dropped the tunnel and silently
-    // discards the TunnelData; live152 measured this directly, finding among 13 129
-    // picks that the average lease had roughly 270 s left while the minimum was
-    // **1 to 4 s**, a span in which such a SYN can never be answered. The `valid`
-    // list is kept for the attribution log, and the pick is taken from `usable`.
-    let usable: Vec<Lease2> = valid
-        .iter()
-        .copied()
-        .filter(|l| l.end_secs as u64 > now + LEASE_MIN_REMAINING_SECS)
-        .collect();
-    // The choice fails open, so a set whose every lease is about to expire is
-    // still tried, which is strictly better than refusing to send, and the refresh
-    // request below has already gone out.
-    let usable = if usable.is_empty() { valid.clone() } else { usable };
+    let leases = &remote.ls2.leases;
     remote.suspect_until.retain(|(_, until)| *until > now);
-    let candidates = selectable_leases(&usable, &remote.suspect_until);
-    // The working lease is kept while it remains usable and unsuspect; a lease that
-    // crosses the expiry margin or receives a mark drops out of `candidates`, which
-    // is the only thing that moves the pin of its own accord.
+
+    // Small stack-backed index list (I2P LeaseSet2 caps at 16 leases; spills to
+    // heap only if a synthetic set carries more than 16).
+    const STACK_CAP: usize = 16;
+    let mut valid_count = 0usize;
+    let mut usable_stack = [0usize; STACK_CAP];
+    let mut usable_len = 0usize;
+    let mut usable_heap: Vec<usize> = Vec::new();
+    let mut valid_stack = [0usize; STACK_CAP];
+    let mut valid_len = 0usize;
+    let mut valid_heap: Vec<usize> = Vec::new();
+
+    for (idx, l) in leases.iter().enumerate() {
+        if !l.is_valid_at(now) {
+            continue;
+        }
+        valid_count += 1;
+        if valid_len < STACK_CAP {
+            valid_stack[valid_len] = idx;
+            valid_len += 1;
+        } else {
+            if valid_heap.is_empty() {
+                valid_heap.extend_from_slice(&valid_stack);
+            }
+            valid_heap.push(idx);
+        }
+        if l.end_secs as u64 > now + LEASE_MIN_REMAINING_SECS {
+            if usable_len < STACK_CAP {
+                usable_stack[usable_len] = idx;
+                usable_len += 1;
+            } else {
+                if usable_heap.is_empty() {
+                    usable_heap.extend_from_slice(&usable_stack);
+                }
+                usable_heap.push(idx);
+            }
+        }
+    }
+    if valid_count == 0 {
+        return None;
+    }
+
+    let usable_indices: &[usize] = if !usable_heap.is_empty() {
+        &usable_heap
+    } else if usable_len > 0 {
+        &usable_stack[..usable_len]
+    } else if !valid_heap.is_empty() {
+        &valid_heap
+    } else {
+        &valid_stack[..valid_len]
+    };
+
+    // Filter out suspect leases, failing open to `usable_indices` when every
+    // candidate is suspect.
+    let mut healthy_stack = [0usize; STACK_CAP];
+    let mut healthy_len = 0usize;
+    let mut healthy_heap: Vec<usize> = Vec::new();
+    for &idx in usable_indices {
+        let tid = leases[idx].tunnel_id;
+        if !remote.suspect_until.iter().any(|(t, _)| *t == tid) {
+            if healthy_len < STACK_CAP {
+                healthy_stack[healthy_len] = idx;
+                healthy_len += 1;
+            } else {
+                if healthy_heap.is_empty() {
+                    healthy_heap.extend_from_slice(&healthy_stack);
+                }
+                healthy_heap.push(idx);
+            }
+        }
+    }
+    let cand_indices: &[usize] = if !healthy_heap.is_empty() {
+        &healthy_heap
+    } else if healthy_len > 0 {
+        &healthy_stack[..healthy_len]
+    } else {
+        usable_indices
+    };
+
     let pinned = if pin {
-        remote
-            .pinned_lease
-            .and_then(|tid| candidates.iter().find(|l| l.tunnel_id == tid).copied())
+        remote.pinned_lease.and_then(|tid| {
+            cand_indices
+                .iter()
+                .map(|&i| leases[i])
+                .find(|l| l.tunnel_id == tid)
+        })
     } else {
         None
     };
+
     let picked = match pinned {
         Some(lease) => Some(lease),
-        // A lease that has already carried a SYN-ACK is tried before an unproven
-        // one of the same set, provided it has enough life left for a handshake;
-        // `choose_lease` handles the rest.
-        None => confirmed_candidate(&candidates, &remote.confirmed_leases, now)
-            .or_else(|| choose_lease(&candidates, remote.lease_cursor).copied()),
+        None => {
+            // Longest-lived confirmed lease with enough remaining lifetime first.
+            let confirmed = cand_indices
+                .iter()
+                .map(|&i| leases[i])
+                .filter(|l| remote.confirmed_leases.contains(&l.tunnel_id))
+                .filter(|l| l.end_secs as u64 > now + CONFIRMED_LEASE_MIN_REMAINING_SECS)
+                .max_by_key(|l| l.end_secs);
+            confirmed.or_else(|| {
+                // Stable newest-first sort over indices (stack array for <= 16).
+                if cand_indices.len() <= STACK_CAP {
+                    let mut ord = [0usize; STACK_CAP];
+                    let n = cand_indices.len();
+                    ord[..n].copy_from_slice(cand_indices);
+                    ord[..n].sort_by_key(|&i| std::cmp::Reverse(leases[i].end_secs));
+                    Some(leases[ord[remote.lease_cursor % n]])
+                } else {
+                    let mut ord = cand_indices.to_vec();
+                    ord.sort_by_key(|&i| std::cmp::Reverse(leases[i].end_secs));
+                    Some(leases[ord[remote.lease_cursor % ord.len()]])
+                }
+            })
+        }
     };
+
     if let Some(lease) = picked {
         remote.last_picked = Some(lease.tunnel_id);
-        // Attribution for live measurement: which lease a send went to, how long it
-        // lives and how many were valid at the time; live142 could correlate only *sets*
-        // and not individual picks, so the round-robin lottery over dead leases remained
-        // invisible in the log. The gateway hash is what ties a pick to the OBEP lines
-        // (`router delivery: sent to router`).
         tracing::debug!(
             tunnel_id = lease.tunnel_id,
             end_secs = lease.end_secs,
             gateway = ?&lease.gateway[..6],
-            valid = valid.len(),
-            usable = usable.len(),
+            valid = valid_count,
+            usable = usable_indices.len(),
             suspects = remote.suspect_until.len(),
             confirmed = remote.confirmed_leases.len(),
             cursor = remote.lease_cursor,
             pinned = pinned.is_some(),
             "destination: lease picked"
         );
-        // The rotation cursor advances only on a *fresh* selection, because a pinned
-        // pick must not consume the next slot, or a rotation after the pin is dropped
-        // would re-select the lease that has just failed.
         if pinned.is_none() {
             remote.lease_cursor = remote.lease_cursor.wrapping_add(1);
         }
@@ -2599,6 +2672,7 @@ fn pick_lease_with(remote: &mut RemoteDestination, now: u64, pin: bool) -> Optio
 /// The rule fails open, for when every candidate is suspect the marks carry no
 /// information, the whole set looking dead, and the caller keeps trying, which is
 /// better than refusing to send at all.
+#[cfg(test)]
 fn selectable_leases(leases: &[Lease2], suspect: &[(u32, u64)]) -> Vec<Lease2> {
     let healthy: Vec<Lease2> = leases
         .iter()
@@ -2618,6 +2692,7 @@ fn selectable_leases(leases: &[Lease2], suspect: &[(u32, u64)]) -> Vec<Lease2> {
 ///
 /// Returning `None` lets the caller fall back to the newest-first rotation, so
 /// that a set whose confirmed tunnels have all died keeps exploring.
+#[cfg(test)]
 fn confirmed_candidate(leases: &[Lease2], confirmed: &[u32], now: u64) -> Option<Lease2> {
     leases
         .iter()
@@ -2630,15 +2705,7 @@ fn confirmed_candidate(leases: &[Lease2], confirmed: &[u32], now: u64) -> Option
 /// The selection rule behind [`pick_lease`], split out so that it can be tested
 /// without a signed lease set: it orders the usable leases newest-first and
 /// rotates through them on every pick.
-///
-/// Newest-first holds on to the lesson of live142, that a fresh tunnel is the one
-/// most likely alive and so the *first* attempt should use it, yet strict
-/// newest-first repeats that lesson at every attempt, which live158 showed to be
-/// just as wrong in the opposite direction: `i2p-projekt.i2p` had **6** valid
-/// leases and all eleven SYNs of a 99 s attempt went to the same newest one, so a
-/// single dead newest lease burned the whole budget. Rotation bounds the worst
-/// case to one attempt per lease, and `suspect_until` in [`selectable_leases`]
-/// keeps a lease that has already swallowed a SYN out of the next round.
+#[cfg(test)]
 fn choose_lease(leases: &[Lease2], cursor: usize) -> Option<&Lease2> {
     if leases.is_empty() {
         return None;

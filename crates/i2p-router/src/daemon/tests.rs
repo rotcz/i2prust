@@ -181,9 +181,10 @@ fn test_image_identity_rejects_other_names() {
 
 #[test]
 fn test_desired_nofile_limit_headroom() {
-    assert_eq!(desired_nofile_limit(0), 4096);
-    assert_eq!(desired_nofile_limit(900), 4096);
-    assert_eq!(desired_nofile_limit(3000), 6512);
+    assert_eq!(desired_nofile_limit(0), 16_384);
+    assert_eq!(desired_nofile_limit(900), 16_384);
+    assert_eq!(desired_nofile_limit(3000), 16_384);
+    assert_eq!(desired_nofile_limit(10_000), 20_512);
 }
 
 /// End-to-end guard: a PID file naming a dead PID is overwritten with our
